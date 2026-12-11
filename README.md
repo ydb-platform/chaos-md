@@ -281,7 +281,7 @@ Lines схемы 3. Кадры `kind=command` передают стадии ко
 |------|--------|---------|----------|
 | [01](docs/01-cpu-load.md) | `01-cpu-load.sh` | blade | Нагрузка CPU (ChaosBlade): одна нода / ДЦ / альт. ДЦ |
 | [02](docs/02-mem-load.md) | `02-mem-load.sh` | blade | Нагрузка RAM + page cache (ChaosBlade) |
-| [03](docs/03-disk-fail.md) | `03-disk-fail.sh` | disk | Смена GPT partlabel → YDB «теряет» диск; восстановление через PCI rescan |
+| [03](docs/03-disk-fail.md) | `03-disk-fail.sh` | disk | Меняет и возвращает метку раздела. Перезапускает выбранный PDisk или службу хранения. |
 | [04](docs/04-net-delay.md) | `04-net-delay.sh` | tc/netem | Задержка исходящего трафика по портам `YDB_PORTS` (IPv4+IPv6) |
 | [05](docs/05-net-loss.md) | `05-net-loss.sh` | tc/netem | Потеря пакетов на YDB-интерконнекте |
 | [06](docs/06-net-drop.md) | `06-net-drop.sh` | iptables | REJECT/DROP интерконнекта на одной ноде (`--drop` для тихого DROP) |

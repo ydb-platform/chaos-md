@@ -13,7 +13,7 @@
 |---|---|---|---|
 | 01 | [`01-cpu-load.sh`](../01-cpu-load.sh) | [01-cpu-load.md](01-cpu-load.md) | Дефицит CPU через ChaosBlade — одна нода, затем весь ДЦ. |
 | 02 | [`02-mem-load.sh`](../02-mem-load.sh) | [02-mem-load.md](02-mem-load.md) | Нагрузка на память (RAM heap + page cache) через ChaosBlade. |
-| 03 | [`03-disk-fail.sh`](../03-disk-fail.sh) | [03-disk-fail.md](03-disk-fail.md) | «Потеря» диска через смену GPT partlabel; восстановление метки и рестарт storage. |
+| 03 | [`03-disk-fail.sh`](../03-disk-fail.sh) | [03-disk-fail.md](03-disk-fail.md) | Меняет и возвращает метку раздела. Перезапускает выбранный PDisk или службу хранения. |
 | 04 | [`04-net-delay.sh`](../04-net-delay.sh) | [04-net-delay.md](04-net-delay.md) | Задержка исходящего YDB-трафика (tc/netem, IPv4+IPv6, sport/dport) — одна нода, затем весь ДЦ. |
 | 05 | [`05-net-loss.sh`](../05-net-loss.sh) | [05-net-loss.md](05-net-loss.md) | Потеря пакетов на YDB-интерконнекте (tc/netem, та же схема фильтров, что 04) — одна нода, затем весь ДЦ. |
 | 06 | [`06-net-drop.sh`](../06-net-drop.sh) | [06-net-drop.md](06-net-drop.md) | Блокировка YDB-интерконнекта (iptables, по умолчанию REJECT) на одной ноде. |
