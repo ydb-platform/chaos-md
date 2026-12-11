@@ -76,7 +76,7 @@ fn draw_menu_bar(f: &mut Frame, _app: &App, area: Rect) {
         .fg(ratatui::style::Color::Gray);
 
     let dots = "·".repeat(area.width.saturating_sub(22) as usize);
-    let text = format!(" 🗿 Chaos MD · v0.5.1  {}", dots);
+    let text = format!(" 🗿 Chaos MD · v{}  {}", env!("CARGO_PKG_VERSION"), dots);
 
     let p = Paragraph::new(ratatui::text::Line::from(text))
         .style(style);

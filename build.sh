@@ -90,16 +90,13 @@ else
     echo "ПРЕДУПРЕЖДЕНИЕ: каталог docs/ не найден." >&2
 fi
 
-# workload/ — нагрузка и вспомогательные скрипты (если есть).
-if [[ -d "${ROOT}/workload" ]]; then
-    while IFS= read -r f; do
-        [[ -n "${f}" ]] || continue
-        mkdir -p "${PKG}/$(dirname "${f}")"
-        cp "${ROOT}/${f}" "${PKG}/${f}"
-    done < <(find workload -type f ! -path '*/\.*' ! -name '._*' ! -name '.DS_Store' 2>/dev/null | sort)
-else
-    echo "ПРЕДУПРЕЖДЕНИЕ: каталог workload/ не найден." >&2
-fi
+# Включаем только файлы поставки, исключая локальные настройки и результаты прогонов.
+for f in workload/{README.md,env.example.sh,defaults.sh,deploy.sh,workload.sh} workload/lib/*.sh \
+    workload-portable-tpcc/{README.md,EXPERIMENT.md,analyze-log.sh,build.sh,calibrate-chaos.sh,config.sh,deploy.sh,evaluate-run.sh,measure-window.sh,metrics.sh,run-chaos-suite.sh,staircase.sh,tpcc.sh} \
+    workload-portable-tpcc/patches/*.patch; do
+    mkdir -p "${PKG}/$(dirname "$f")"
+    cp "$f" "${PKG}/$f"
+done
 
 # Chaos MD: бинарники — в dist/ внутри пакета (chaos-md.sh ищет ${REPO_ROOT}/dist/chaos-md.*).
 mkdir -p "${PKG}/dist"
@@ -149,4 +146,4 @@ tar -czf "${ARCHIVE}" \
 echo ""
 echo "Создан: ${ARCHIVE}"
 ls -lh "${ARCHIVE}"
-tar -tzf "${ARCHIVE}" | head -25
+tar -tzf "${ARCHIVE}" | sed -n '1,25p'

@@ -22,7 +22,11 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # shellcheck source=env.sh
-source "${SCRIPT_DIR}/env.sh"
+if [[ -f "${SCRIPT_DIR}/env.sh" ]]; then
+    source "${SCRIPT_DIR}/env.sh"
+else
+    source "${SCRIPT_DIR}/defaults.sh"
+fi
 # shellcheck source=lib/log.sh
 source "${SCRIPT_DIR}/lib/log.sh"
 # shellcheck source=lib/ydb.sh
