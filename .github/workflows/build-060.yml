@@ -1,0 +1,30 @@
+name: Сборка 0.6.0
+on:
+  push:
+    branches: [feat/build-0.6.0]
+permissions:
+  contents: read
+jobs:
+  binaries:
+    strategy:
+      matrix:
+        include:
+          - {runner: ubuntu-24.04, target: x86_64-unknown-linux-musl, suffix: x86_64}
+          - {runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, suffix: aarch64}
+          - {runner: macos-15, target: aarch64-apple-darwin, suffix: darwin_arm64}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y musl-tools
+      - run: |
+          rustup target add ${{ matrix.target }}
+          cd chaos-md
+          cargo test --locked
+          cargo build --locked --release --target ${{ matrix.target }}
+          cp target/${{ matrix.target }}/release/chaos-md ../chaos-md.${{ matrix.suffix }}
+          ../chaos-md.${{ matrix.suffix }} --version | grep -F 0.6.0
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chaos-md.${{ matrix.suffix }}
+          path: chaos-md.${{ matrix.suffix }}
