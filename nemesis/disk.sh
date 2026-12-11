@@ -120,3 +120,14 @@ ls -l "/dev/disk/by-partlabel/${lab_off}" 2>/dev/null || echo "  нет ${lab_of
 ls -l "/dev/disk/by-partlabel/${lab_on}" 2>/dev/null || echo "  нет ${lab_on}"
 REMOTE
 }
+
+nemesis_pdisk() {
+    local host=$1 action=$2 operation=$3 args
+    shift 3
+    printf -v args ' %q' "$action" "$operation" "$@"
+    chaos_term_remote_cmd "ssh $host  PDisk $action"
+    # Файл нужен удалённому таймеру даже после разрыва SSH.
+    ssh "${SSH_OPTS[@]}" "$host" \
+        "set -e; tmp=\$(mktemp); trap 'rm -f -- \"\$tmp\"' EXIT; cat >\"\$tmp\"; bash \"\$tmp\"$args" \
+        < "${SCRIPT_DIR}/nemesis/pdisk-remote.sh"
+}

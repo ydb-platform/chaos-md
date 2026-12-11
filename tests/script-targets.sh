@@ -16,6 +16,7 @@ for script in "${SCRIPTS[@]}"; do cp "${ROOT}/${script}" "${SANDBOX}/${script}";
 for library in operation.sh json.sh cli.sh hosts.sh util.sh; do cp "${ROOT}/lib/${library}" "${SANDBOX}/lib/${library}"; done
 
 cat > "${SANDBOX}/lib/init.sh" <<'INIT'
+LOG_DIR="${SCRIPT_DIR}"
 SINGLE_HOST=default-node
 DC_HOSTS=(default-dc-a default-dc-b)
 DC_ALT_HOSTS=(default-alt)
@@ -51,6 +52,7 @@ NEMESIS
 cat > "${SANDBOX}/nemesis/disk.sh" <<'NEMESIS'
 nemesis_disk_teardown() { record_hosts "$1"; }
 nemesis_disk_apply() { record_hosts "$1"; }
+nemesis_pdisk() { printf '%s %s %s\n' "$1" "$2" "$3" >> "$TEST_CALLS"; }
 NEMESIS
 cat > "${SANDBOX}/nemesis/proc.sh" <<'NEMESIS'
 nemesis_proc_freeze_teardown() { record_hosts "$1"; }
@@ -90,3 +92,20 @@ JSON_OUTPUT="$("${BASH_BIN}" "${SANDBOX}/06-net-drop.sh" --teardown --hosts sele
 [[ "${JSON_OUTPUT}" == *'"event":"complete"'* ]]
 [[ "${JSON_OUTPUT}" == *'"result":"command_succeeded"'* ]]
 printf '06-net-drop.sh: JSON Lines completion passed\n'
+
+op=1234567890abcdef1234567890abcdef
+: > "$CALLS"
+CHAOS_DISK_RESTART_MODE=none "${BASH_BIN}" "${SANDBOX}/03-disk-fail.sh" --hosts selected-a --operation "$op" --restart-mode pdisk
+[[ "$(cat "$CALLS")" == "$(printf 'selected-a apply %s\nselected-a restore %s' "$op" "$op")" ]]
+: > "$CALLS"
+printf '%s\n' "$op" > "$SANDBOX/03-disk-fail.selected-a.pdisk"
+"${BASH_BIN}" "${SANDBOX}/03-disk-fail.sh" --hosts selected-a -D
+[[ "$(cat "$CALLS")" == "selected-a restore $op" ]]
+[[ ! -e "$SANDBOX/03-disk-fail.selected-a.pdisk" ]]
+: > "$CALLS"
+CHAOS_DISK_RESTART_MODE=pdisk "${BASH_BIN}" "${SANDBOX}/03-disk-fail.sh" --hosts selected-a --no-restart
+[[ "$(cat "$CALLS")" == selected-a ]]
+: > "$CALLS"
+if "${BASH_BIN}" "${SANDBOX}/03-disk-fail.sh" --hosts selected-a --restart-mode unknown; then exit 1; fi
+[[ ! -s "$CALLS" ]]
+printf '03-disk-fail.sh: restart mode, precedence and saved recovery passed\n'
