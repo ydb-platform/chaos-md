@@ -52,6 +52,7 @@ $(basename "$0") — install VictoriaMetrics (single) on ${MON_HOST}.
   VM_DATA_DIR=${VM_DATA_DIR}
   VM_PORT=${VM_PORT}
   VM_RETENTION=${VM_RETENTION}
+  VM_SEARCH_LATENCY_OFFSET=${VM_SEARCH_LATENCY_OFFSET:-30s}
   Cluster hosts (${#CLUSTER_HOSTS[@]}): ${CLUSTER_HOSTS[*]}
     YDB_MON_PORTS:   ${YDB_MON_PORTS}
     YDB_MON_PD_PORT: ${YDB_MON_PD_PORT} (порт мониторинга узла хранения, pdisks/vdisks)
@@ -80,21 +81,30 @@ if [[ "${MODE_CHECK}" == "true" ]]; then
     log_section "Проверка VictoriaMetrics на ${MON_HOST}"
     run_cmd "docker ps --filter name=^vm$ --format '{{.Names}}\t{{.Status}}\t{{.Ports}}'"
     run_cmd "curl -sf http://localhost:${VM_PORT}/-/ready && echo '  ready=ok' || echo '  ready=FAIL'"
-    run_cmd "curl -sf 'http://localhost:${VM_PORT}/api/v1/targets?state=unhealthy' | python3 -m json.tool 2>/dev/null | head -40 || true"
+    run_cmd "curl -sf 'http://localhost:${VM_PORT}/api/v1/targets?state=unhealthy' | jq . 2>/dev/null | head -40 || true"
     exit 0
 fi
 
 log_section "Установка VictoriaMetrics на ${MON_HOST}"
-log "Образ: ${VICTORIA_DOCKER_IMAGE}, retention: ${VM_RETENTION}, port: ${VM_PORT}"
+log "Образ: ${VICTORIA_DOCKER_IMAGE}, retention: ${VM_RETENTION}, port: ${VM_PORT}, search latency: ${VM_SEARCH_LATENCY_OFFSET:-30s}"
 log "Хосты (${#CLUSTER_HOSTS[@]}): ${CLUSTER_HOSTS[*]}"
 log "YDB mon: YDB_MON_PORTS=${YDB_MON_PORTS}, pdisks/vdisks: YDB_MON_PD_PORT=${YDB_MON_PD_PORT}"
+
+VM_TCP6_ARG=""
+if [[ "${VM_ENABLE_TCP6:-false}" == "true" ]]; then
+    VM_TCP6_ARG="-enableTCP6"
+fi
 
 # Сгенерировать файл таргетов в формате file_sd_configs (одна группа).
 build_targets_yml() {
     local port="$1" container_label="$2"
+    local -a hosts=("${CLUSTER_HOSTS[@]}")
+    if [[ ! " ${hosts[*]} " == *" ${MON_HOST} "* ]]; then
+        hosts+=("${MON_HOST}")
+    fi
     echo "- targets:"
     local h
-    for h in "${CLUSTER_HOSTS[@]}"; do
+    for h in "${hosts[@]}"; do
         printf '    - %s:%s\n' "${h}" "${port}"
     done
     cat <<EOF
@@ -178,6 +188,8 @@ run_cmd "docker run -d --name vm --restart unless-stopped \
     -storageDataPath=/victoria-metrics-data \
     -httpListenAddr=:${VM_PORT} \
     -retentionPeriod=${VM_RETENTION} \
+    -search.latencyOffset=${VM_SEARCH_LATENCY_OFFSET:-30s} \
+    ${VM_TCP6_ARG} \
     -promscrape.config=/etc/scrape.yml"
 
 if [[ "${CHAOS_DRY_RUN}" != "true" ]]; then

@@ -10,7 +10,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SELF_PATH="${SCRIPT_DIR}/$(basename "${BASH_SOURCE[0]}")"
 
 # shellcheck source=env.sh
-source "${SCRIPT_DIR}/env.sh"
+if [[ -f "${SCRIPT_DIR}/env.sh" ]]; then
+    source "${SCRIPT_DIR}/env.sh"
+else
+    source "${SCRIPT_DIR}/defaults.sh"
+fi
 # shellcheck source=lib/log.sh
 source "${SCRIPT_DIR}/lib/log.sh"
 
