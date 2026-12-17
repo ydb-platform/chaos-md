@@ -67,7 +67,7 @@ Chaos MD — набор инструментов для проведения у�
 
 ### Из релизного архива
 
-Скачайте последний релиз со [страницы релизов GitHub](https://github.com/smartlime/chaos-md/releases), распакуйте и запустите:
+Скачайте последний релиз со [страницы релизов GitHub](https://github.com/ydb-platform/chaos-md/releases), распакуйте и запустите:
 
 ```bash
 tar -xzf disarray-YYYY-MM-DD.tar.gz
@@ -81,7 +81,7 @@ cp env.example.sh env.sh
 ### Из репозитория
 
 ```bash
-git clone https://github.com/smartlime/chaos-md.git
+git clone https://github.com/ydb-platform/chaos-md.git
 cd chaos-md
 cp env.example.sh env-stand.sh
 # отредактировать env-stand.sh под свой стенд
