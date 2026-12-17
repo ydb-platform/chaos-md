@@ -142,6 +142,33 @@ nemesis_pdisk() {
         < "${BASH_SOURCE[0]}"
 }
 
+ydb_get_token() {
+    local args=()
+    if [[ -n $profile ]]; then
+        args=(-p "$profile")
+    else
+        [[ -n $endpoint && -n $database ]] || fail 'Требуется профиль или endpoint и база YDB'
+        args=(-e "$endpoint" -d "$database")
+        [[ -z $ca ]] || args+=(--ca-file "$ca")
+    fi
+    token=$("$bin" "${args[@]}" auth get-token -f </dev/null)
+    [[ -n $token && $token != *[$'\r\n']* ]] || fail 'Не получен токен YDB'
+}
+
+ydb_api() {
+    local path=$1
+    shift
+    local args=(--fail --silent --show-error --max-time 10)
+    [[ -z $ca ]] || args+=(--cacert "$ca")
+    printf 'Cookie: ydb_session_id=%s\n' "$token" |
+        curl "${args[@]}" -H @- "$url$path" "$@"
+}
+
+ydb_restart_pdisk() {
+    ydb_api "/pdisk/restart?pdisk_id=$id" -H 'Content-Type: application/json' -d '{}' |
+        jq -e 'if .result == true then true else error(.error // "Restart PDisk failed") end' >/dev/null
+}
+
 # При подключении через source доступны только функции немезиса.
 # SSH и таймер запускают тот же файл как скрипт обслуживания PDisk.
 if [[ ${BASH_SOURCE[0]} != "$0" ]]; then
@@ -161,37 +188,10 @@ flock -x 9
 
 fail() { echo "PDisk: $*" >&2; exit 1; }
 
-get_token() {
-    local args=()
-    if [[ -n $profile ]]; then
-        args=(-p "$profile")
-    else
-        [[ -n $endpoint && -n $database ]] || fail 'Требуется профиль или endpoint и база YDB'
-        args=(-e "$endpoint" -d "$database")
-        [[ -z $ca ]] || args+=(--ca-file "$ca")
-    fi
-    token=$("$bin" "${args[@]}" auth get-token -f </dev/null)
-    [[ -n $token && $token != *[$'\r\n']* ]] || fail 'Не получен токен YDB'
-}
-
-api() {
-    local path=$1
-    shift
-    local args=(--fail --silent --show-error --max-time 10)
-    [[ -z $ca ]] || args+=(--cacert "$ca")
-    printf 'Cookie: ydb_session_id=%s\n' "$token" |
-        curl "${args[@]}" -H @- "$url$path" "$@"
-}
-
-restart() {
-    api "/pdisk/restart?pdisk_id=$id" -H 'Content-Type: application/json' -d '{}' |
-        jq -e 'if .result == true then true else error(.error // "Restart PDisk failed") end' >/dev/null
-}
-
 wait_state() {
     local expected=$1 observed deadline=$((SECONDS + 60))
     while :; do
-        observed=$(api "/pdisk/info?pdisk_id=$id" | jq -r '
+        observed=$(ydb_api "/pdisk/info?pdisk_id=$id" | jq -r '
             .Whiteboard | if .PDisk.State == "Normal" and
                 any(.VDisks[]?; .VDiskState != "OK" or .Replicated != true)
             then "VDisk recovery" else .PDisk.State // "Unknown" end')
@@ -214,8 +214,8 @@ set_label() {
 
 restore() {
     set_label "$normal"
-    get_token
-    restart
+    ydb_get_token
+    ydb_restart_pdisk
     wait_state Normal
     rm -f "$state/active"
 }
@@ -230,7 +230,7 @@ if [[ $action == restore ]]; then
 fi
 
 [[ $action == apply ]]
-[[ ! -e $state/active ]] || fail 'Предыдущий PDisk ещё не восстановлен'
+[[ ! -e $state/active && ! -e $state/small.active ]] || fail 'Предыдущий PDisk ещё не восстановлен'
 disk=$1 part=$2 normal=$3 off=$4 duration=$5
 bin=$6 profile=$7 endpoint=$8 database=$9 ca=${10} port=${11}
 [[ $port =~ ^[0-9]+$ ]] || fail 'Некорректный порт мониторинга'
@@ -241,8 +241,8 @@ partition=$(readlink -e "/dev/disk/by-partlabel/$normal")
 [[ $(cat "/sys/class/block/${partition##*/}/partition") == "$part" ]] || fail 'Не совпадает номер раздела'
 uuid=$(lsblk -dnro PARTUUID "$partition")
 [[ -n $uuid && ! -e /dev/disk/by-partlabel/$off ]] || fail 'Не определён PARTUUID или временная метка уже занята'
-get_token
-id=$(api '/viewer/pdiskinfo?node_id=0' | jq -er --arg path "/dev/disk/by-partlabel/$normal" '
+ydb_get_token
+id=$(ydb_api '/viewer/pdiskinfo?node_id=0' | jq -er --arg path "/dev/disk/by-partlabel/$normal" '
     [.PDiskStateInfo[] | select(.Path == $path)] | if length == 1 then
     (first | "\(.NodeId)-\(.PDiskId)") else error("Нет однозначного соответствия PDisk") end')
 [[ $id =~ ^[1-9][0-9]*-[1-9][0-9]*$ ]]
@@ -258,5 +258,5 @@ nohup bash -c 'sleep "$1"; exec bash "$2" restore "$3"' _ "$duration" "$state/re
     </dev/null >"$state/timer.log" 2>&1 9>&- &
 set_label "$off"
 [[ ! -e /dev/disk/by-partlabel/$normal ]] || fail 'Рабочая метка осталась доступна'
-restart
+ydb_restart_pdisk
 wait_state OpenFileError

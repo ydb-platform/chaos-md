@@ -7,6 +7,10 @@
 log_tl() {
     local event="$1"; shift
     local details="$*"
+    if [[ -n "${CHAOS_SCENARIO:-}" ]]; then
+        details+="  scenario=${CHAOS_SCENARIO}"
+        [[ -z "${CHAOS_HYPOTHESIS:-}" ]] || details+="  hypothesis=${CHAOS_HYPOTHESIS}"
+    fi
     local timeline="${LOG_DIR}/timeline.log"
 
     case "${event}" in

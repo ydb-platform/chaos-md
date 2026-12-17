@@ -6,15 +6,10 @@
 use ansi_to_tui::IntoText;
 use ratatui::text::Line;
 
+#[derive(Default)]
 pub struct LogParser {
     current: Vec<u8>,
     cr_pending: bool,
-}
-
-impl Default for LogParser {
-    fn default() -> Self {
-        Self { current: Vec::new(), cr_pending: false }
-    }
 }
 
 pub struct LogUpdate {
@@ -55,7 +50,10 @@ impl LogParser {
         } else {
             Some(String::from_utf8_lossy(&self.current).replace('\r', ""))
         };
-        LogUpdate { new_lines, current_line }
+        LogUpdate {
+            new_lines,
+            current_line,
+        }
     }
 }
 

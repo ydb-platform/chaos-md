@@ -1,97 +1,107 @@
-//! Состояние приложения.
-
-use std::collections::{HashMap, VecDeque};
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
-
+use crate::{
+    catalog::{Catalog, Scope},
+    plan::{Plan, Test},
+    queue::{self, Step},
+};
+use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Local};
 use ratatui::text::Line;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
 
-use crate::catalog::CATALOG;
-use crate::queue::{Phases, Step};
-
-/// Какая зона UI в фокусе.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
-    Selector,
+    Tests,
+    Params,
+    Start,
     Log,
+    Queue,
     Timeline,
 }
 
-/// Что выделено в Selector.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SelectorItem {
-    /// Тест по индексу в CATALOG (0..12).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Row {
+    Group(String),
     Test(usize),
-    PhaseNode,
-    PhaseDc,
-    DryRun,
-    TimeTest,
-    TimeWait,
-    Start,
 }
 
-impl SelectorItem {
-    /// Полный список итемов в порядке навигации сверху вниз.
-    pub fn all() -> Vec<SelectorItem> {
-        let mut v: Vec<_> = (0..CATALOG.len()).map(SelectorItem::Test).collect();
-        v.push(SelectorItem::PhaseNode);
-        v.push(SelectorItem::PhaseDc);
-        v.push(SelectorItem::DryRun);
-        v.push(SelectorItem::TimeTest);
-        v.push(SelectorItem::TimeWait);
-        v.push(SelectorItem::Start);
-        v
-    }
-
-    /// К какой функциональной группе относится итем.
-    pub fn group(self) -> SelectorGroup {
-        match self {
-            SelectorItem::Test(_)
-            | SelectorItem::PhaseNode
-            | SelectorItem::PhaseDc
-            | SelectorItem::DryRun => SelectorGroup::TestList,
-            SelectorItem::TimeTest | SelectorItem::TimeWait => SelectorGroup::TimeFields,
-            SelectorItem::Start => SelectorGroup::StartButton,
-        }
-    }
-}
-
-/// Подгруппа внутри панели Selector — отдельная точка фокуса Tab.
-/// Внутри группы навигация ↑/↓; Tab переключает на следующую группу.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SelectorGroup {
-    /// Список тестов + фазы + dry-run — всё, что переключается Space.
-    TestList,
-    /// Поля ввода времени и паузы.
-    TimeFields,
-    /// Кнопка Запуск/Стоп.
-    StartButton,
+pub enum Dialog {
+    Help,
+    Settings,
+    Description,
+    Plans,
+    Start,
+    Stop,
+    Quit,
+    Edit,
 }
 
-impl SelectorGroup {
-    /// Индекс первого итема этой группы в `SelectorItem::all()`.
-    pub fn first_idx(self) -> usize {
-        SelectorItem::all()
-            .iter()
-            .position(|i| i.group() == self)
-            .expect("group must contain at least one item")
-    }
+pub struct FieldEdit {
+    pub text: String,
+    pub cursor: usize,
+    pub pristine: bool,
+}
+pub struct Draft {
+    pub test: Test,
+    pub row: usize,
+}
 
-    /// Индекс последнего итема этой группы.
-    pub fn last_idx(self) -> usize {
-        SelectorItem::all()
-            .iter()
-            .rposition(|i| i.group() == self)
-            .expect("group must contain at least one item")
-    }
-
-    pub fn next(self) -> Option<SelectorGroup> {
-        match self {
-            SelectorGroup::TestList => Some(SelectorGroup::TimeFields),
-            SelectorGroup::TimeFields => Some(SelectorGroup::StartButton),
-            SelectorGroup::StartButton => None,
+pub struct View {
+    pub path: Option<PathBuf>,
+    pub plan: Plan,
+    pub selected: Vec<bool>,
+    pub cursor: usize,
+    pub folded: HashSet<String>,
+}
+impl View {
+    pub fn new(path: Option<PathBuf>, plan: Plan) -> Self {
+        let len = plan.tests.len();
+        let cursor = usize::from(path.is_none() && len > 0);
+        Self {
+            path,
+            plan,
+            selected: vec![false; len],
+            cursor,
+            folded: HashSet::new(),
         }
+    }
+    pub fn rows(&self) -> Vec<Row> {
+        let mut rows = vec![];
+        let mut prev = None;
+        for (i, t) in self.plan.tests.iter().enumerate() {
+            if self.path.is_none() {
+                let g = &t.entry.group;
+                if prev != Some(g) {
+                    rows.push(Row::Group(g.clone()));
+                    prev = Some(g)
+                }
+                if self.folded.contains(g) {
+                    continue;
+                }
+            }
+            rows.push(Row::Test(i));
+        }
+        rows
+    }
+    pub fn index(&self) -> Option<usize> {
+        match self.rows().get(self.cursor) {
+            Some(Row::Test(i)) => Some(*i),
+            _ => None,
+        }
+    }
+    pub fn key(&self) -> String {
+        self.path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+    pub fn count(&self) -> usize {
+        self.selected.iter().filter(|v| **v).count()
+    }
+    pub fn queue(&self) -> Result<Vec<Step>> {
+        queue::build(&self.plan, &self.selected)
     }
 }
 
@@ -99,17 +109,24 @@ impl SelectorGroup {
 pub enum RunnerStatus {
     Idle,
     /// step_idx — индекс в queue; started_at — когда начался текущий шаг.
-    Running { step_idx: usize, started_at: Instant, started_wall: DateTime<Local> },
-    /// Завершено успешно или с ошибкой; через несколько секунд возвращаемся к Idle.
-    Finished { ok: bool, at: Instant },
+    Running {
+        step_idx: usize,
+        started_at: Instant,
+        started_wall: DateTime<Local>,
+    },
+    /// Результат отображается до следующего действия.
+    Finished {
+        ok: bool,
+        at: Instant,
+    },
 }
 
 #[derive(Debug, Default, Clone)]
 pub struct CurrentEvent {
-    pub kind: String,             // "CHAOS_START"
+    pub kind: String, // "CHAOS_START"
     pub started_wall: Option<DateTime<Local>>,
-    pub raw_details: String,      // "net delay  scope=dc  hosts=4  delay=50ms  timeout=600s"
-    pub timeout_s: Option<u32>,   // спарсенный timeout=
+    pub raw_details: String, // "net delay  scope=dc  hosts=4  delay=50ms  timeout=600s"
+    pub timeout_s: Option<u32>, // спарсенный timeout=
     pub scope: Option<String>,
     pub hosts: Option<u32>,
 }
@@ -122,215 +139,382 @@ pub struct CheckDialog {
     pub loading: bool,
 }
 
+// Записи не меняются после добавления. Повторно считаем переносы только при смене ширины.
+pub struct LogLine {
+    pub text: Line<'static>,
+    pub(crate) wrapped: std::cell::Cell<(u16, usize)>,
+}
+
+impl<T: Into<Line<'static>>> From<T> for LogLine {
+    fn from(text: T) -> Self {
+        Self {
+            text: text.into(),
+            wrapped: Default::default(),
+        }
+    }
+}
+
+/// Число видимых строк зависит от размера терминала и переноса текста.
+#[derive(Default)]
+pub struct Viewport {
+    pub dialog_max: std::cell::Cell<usize>,
+    pub queue_max: std::cell::Cell<usize>,
+    pub log_max: std::cell::Cell<usize>,
+}
+
 pub struct App {
+    pub viewport: Viewport,
     pub repo_root: PathBuf,
-    pub log_dir: PathBuf,
     pub timeline_path: PathBuf,
-
-    // selector
-    pub selected: Vec<bool>,
-    pub phases: Phases,
-    pub time_test_s: u32,
-    pub time_wait_s: u32,
-    pub selector_idx: usize, // индекс в SelectorItem::all()
-    pub selector_group: SelectorGroup, // подгруппа Selector (Tab-стоп)
-    /// «Свежий» вход в поле — первая цифра заменит значение, дальше дополняет.
-    pub time_field_pristine: bool,
-
-    // фокус
+    pub views: Vec<View>,
+    pub active: usize,
+    pub last_plan: usize,
     pub focus: Focus,
-
-    // лог теста (центральная зона)
-    pub log_lines: VecDeque<Line<'static>>,
+    pub param: usize,
+    pub scope_column: usize,
+    pub dialog: Option<Dialog>,
+    pub draft: Option<Draft>,
+    pub edit: Option<FieldEdit>,
+    pub picker: usize,
+    pub scroll: usize,
+    pub yes: bool,
+    pub message: String,
+    pub queue_scroll: usize,
+    pub env_config: HashMap<String, String>,
+    pub force_redraw: bool,
+    pub stop_teardown_running: bool,
+    pub stop_requested: bool,
+    pub quit_after_stop: bool,
+    pub should_quit: bool,
+    pub dry_run: bool,
+    pub force_dry: bool,
+    pub check_dialog: Option<CheckDialog>,
+    pub pending_check: Option<usize>,
+    pub runner: RunnerStatus,
+    pub queue: Vec<Step>,
+    pub log_lines: VecDeque<LogLine>,
     pub log_current: Option<String>,
-    pub log_scroll: usize, // 0 = к низу
+    pub log_scroll: usize,
     pub log_max: usize,
-
-    // timeline (нижняя зона)
-    pub timeline_lines: VecDeque<Line<'static>>,
+    pub timeline_lines: VecDeque<LogLine>,
     pub timeline_scroll: usize,
     pub timeline_max: usize,
-
-    // status (правый-низ)
     pub current_event: Option<CurrentEvent>,
-
-    // очередь и runner
-    pub queue: Vec<Step>,
-    pub runner: RunnerStatus,
-
-    // dry-run: пропихиваем --dry-run в каждый bash-вызов
-    pub dry_run: bool,
-
-    // подтверждение выхода
-    pub quit_pending: bool,
-
-    // флаг «надо выйти после следующего тика»
-    pub should_quit: bool,
-
-    // диалог Check: Some = открыт
-    pub check_dialog: Option<CheckDialog>,
-    // запрос на открытие диалога (test_idx в CATALOG)
-    pub pending_check: Option<usize>,
-
-    // диалог конфигурации
-    pub config_dialog_open: bool,
-    pub env_config: HashMap<String, String>,
-
-    // остановка текущей очереди тестов
     pub chaos_started_at: Option<Instant>,
-    pub force_redraw: bool,
-    pub stop_requested: bool,
-    /// Открыто окошко подтверждения остановки.
-    pub stop_confirm_pending: bool,
-    /// Идёт teardown по запросу пользователя — следующий Exited переводит в Idle.
-    pub stop_teardown_running: bool,
-
-    // индексы завершённых тестов (для отображения галок)
-    pub finished_tests: Vec<bool>,
 }
 
 impl App {
-    pub fn new(repo_root: PathBuf) -> Self {
-        let log_dir = repo_root.join("logs");
-        let timeline_path = log_dir.join("timeline.log");
-        let env_config = parse_env_sh(&repo_root.join("env.sh"));
-        Self {
-            repo_root,
-            log_dir,
-            timeline_path,
-            selected: vec![false; CATALOG.len()],
-            phases: Phases { node: true, dc: true, dc_alt: false },
-            time_test_s: 1200,
-            time_wait_s: 600,
-            selector_idx: 0,
-            selector_group: SelectorGroup::TestList,
-            time_field_pristine: true,
-            focus: Focus::Selector,
-            log_lines: VecDeque::new(),
-            log_current: None,
-            log_scroll: 0,
-            log_max: 10_000,
-            timeline_lines: VecDeque::new(),
-            timeline_scroll: 0,
-            timeline_max: 5_000,
-            current_event: None,
-            queue: Vec::new(),
-            runner: RunnerStatus::Idle,
-            dry_run: true,
-            quit_pending: false,
+    pub fn new(root: PathBuf, explicit: Option<&Path>) -> Result<Self> {
+        let catalog = Catalog::load(&root)?;
+        let env_config = parse_env_sh(&root.join("env.sh"));
+        let mut base = Plan::catalog(&catalog);
+        if let Some(t) = env_config
+            .get("DEFAULT_CHAOS_TIMEOUT")
+            .and_then(|v| v.parse().ok())
+            .filter(|v| (1..=100000).contains(v))
+        {
+            base.defaults.node = t;
+            base.defaults.dc = t;
+        }
+        let settings = base.defaults.clone();
+        let mut views = vec![View::new(None, base)];
+        let mut paths = Vec::new();
+        let folder = root.join("plans");
+        if folder.is_dir() {
+            for f in std::fs::read_dir(folder)? {
+                let path = f?.path();
+                if matches!(
+                    path.extension().and_then(|s| s.to_str()),
+                    Some("yaml" | "yml")
+                ) {
+                    paths.push(path)
+                }
+            }
+        }
+        let explicit = explicit
+            .map(|p| {
+                p.canonicalize()
+                    .with_context(|| format!("План {}", p.display()))
+            })
+            .transpose()?;
+        if let Some(p) = &explicit {
+            paths.push(p.clone())
+        }
+        paths.sort();
+        paths.dedup();
+        let mut active = 0;
+        let mut warnings = VecDeque::new();
+        for p in paths {
+            let requested = Some(&p) == explicit.as_ref();
+            match Plan::load_with_defaults(&p, &catalog, settings.clone()) {
+                Ok(plan) => {
+                    if requested {
+                        active = views.len()
+                    }
+                    views.push(View::new(Some(p), plan))
+                }
+                Err(e) if requested => return Err(e).with_context(|| p.display().to_string()),
+                Err(e) => warnings
+                    .push_back(Line::raw(format!("План {} недоступен: {e:#}", p.display())).into()),
+            }
+        }
+        let hosts = env_config
+            .get("CHAOS_STORAGE_ROLLING_HOSTS")
+            .map_or(0, |s| s.split_whitespace().count());
+        if hosts >= 2 {
+            for v in &mut views {
+                for t in &mut v.plan.tests {
+                    if t.entry.id == "storage-rolling-restart" {
+                        t.repetitions = hosts as u32
+                    }
+                }
+            }
+        }
+        let mut app = Self {
+            viewport: Viewport::default(),
+            timeline_path: root.join("logs/timeline.log"),
+            repo_root: root,
+            env_config,
+            views,
+            active,
+            last_plan: active.max(1),
+            focus: Focus::Tests,
+            param: 0,
+            scope_column: 0,
+            dialog: None,
+            draft: None,
+            edit: None,
+            picker: 0,
+            scroll: 0,
+            yes: false,
+            message: String::new(),
+            queue_scroll: 0,
+            force_redraw: false,
+            stop_teardown_running: false,
+            stop_requested: false,
+            quit_after_stop: false,
             should_quit: false,
+            dry_run: true,
+            force_dry: false,
             check_dialog: None,
             pending_check: None,
-            config_dialog_open: false,
-            env_config,
+            runner: RunnerStatus::Idle,
+            queue: vec![],
+            log_lines: warnings,
+            log_current: None,
+            log_scroll: 0,
+            log_max: 10000,
+            timeline_lines: VecDeque::new(),
+            timeline_scroll: 0,
+            timeline_max: 5000,
+            current_event: None,
             chaos_started_at: None,
-            force_redraw: false,
-            stop_requested: false,
-            stop_confirm_pending: false,
-            stop_teardown_running: false,
-            finished_tests: vec![false; CATALOG.len()],
+        };
+        if explicit.is_some() {
+            app.view_mut().select_enabled();
         }
+        Ok(app)
     }
-
-    pub fn current_selector_item(&self) -> SelectorItem {
-        SelectorItem::all()[self.selector_idx]
+    pub fn view(&self) -> &View {
+        &self.views[self.active]
     }
-
-    /// Передвинуть курсор в селекторе с учётом текущей группы. Курсор не
-    /// «выпрыгивает» из группы — для перехода к следующей группе нужно Tab.
-    pub fn selector_move(&mut self, delta: isize) {
-        let all = SelectorItem::all();
-        let new = self.selector_idx as isize + delta;
-        if new < 0 || new >= all.len() as isize {
+    pub fn view_mut(&mut self) -> &mut View {
+        &mut self.views[self.active]
+    }
+    pub fn change_view(&mut self, i: usize) {
+        if self.is_running() {
             return;
         }
-        let new_idx = new as usize;
-        if all[new_idx].group() != self.selector_group {
+        if i >= self.views.len() {
+            self.message = "Нет доступных планов".into();
             return;
         }
-        self.selector_idx = new_idx;
-        if self.selector_group == SelectorGroup::TimeFields {
-            self.time_field_pristine = true;
+        self.active = i;
+        if i > 0 {
+            self.last_plan = i
         }
+        self.focus = Focus::Tests;
+        self.queue_scroll = 0;
+        self.queue.clear();
+        self.runner = RunnerStatus::Idle;
     }
-
-    /// Сделать активной указанную группу и поставить курсор на её первый итем.
-    pub fn enter_selector_group(&mut self, group: SelectorGroup) {
-        self.selector_group = group;
-        self.selector_idx = group.first_idx();
-        if group == SelectorGroup::TimeFields {
-            self.time_field_pristine = true;
-        }
+    pub fn current(&self) -> Option<&Test> {
+        self.view().index().map(|i| &self.view().plan.tests[i])
     }
-
-    /// Текущий running step, если есть.
-    pub fn running_step(&self) -> Option<(&Step, Instant)> {
-        if let RunnerStatus::Running { step_idx, started_at, .. } = &self.runner {
-            self.queue.get(*step_idx).map(|s| (s, *started_at))
+    pub fn stand(&self) -> String {
+        let hosts = self
+            .env("CLUSTER_HOSTS")
+            .split_whitespace()
+            .collect::<Vec<_>>();
+        let name = [
+            self.env("STAND_NAME"),
+            hosts.first().copied().unwrap_or_default(),
+            self.env("SINGLE_HOST"),
+        ]
+        .into_iter()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .unwrap_or("Стенд не указан");
+        if hosts.is_empty() {
+            name.into()
         } else {
-            None
+            format!("{name} (узлов: {})", hosts.len())
         }
     }
-
+    pub fn env(&self, key: &str) -> &str {
+        self.env_config
+            .get(key)
+            .map(|s| s.as_str())
+            .unwrap_or_default()
+    }
+    pub fn open(&mut self, d: Dialog) {
+        self.dialog = Some(d);
+        self.yes = false;
+        self.scroll = 0;
+    }
     pub fn step_count(&self) -> (usize, usize) {
-        match &self.runner {
+        match self.runner {
             RunnerStatus::Running { step_idx, .. } => (step_idx + 1, self.queue.len()),
             _ => (0, self.queue.len()),
         }
     }
-
     pub fn is_running(&self) -> bool {
         matches!(self.runner, RunnerStatus::Running { .. })
     }
-}
-
-/// Сколько секунд прошло с момента старта current_event (CHAOS_START).
-pub fn elapsed_since(started: DateTime<Local>) -> u32 {
-    let now = Local::now();
-    (now - started).num_seconds().max(0) as u32
-}
-
-pub fn fmt_hms(s: u32) -> String {
-    if s >= 3600 {
-        format!("{:02}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
-    } else {
-        format!("{:02}:{:02}", s / 60, s % 60)
+    pub fn running_step(&self) -> Option<(&Step, Instant)> {
+        if let RunnerStatus::Running {
+            step_idx,
+            started_at,
+            ..
+        } = self.runner
+        {
+            self.queue.get(step_idx).map(|s| (s, started_at))
+        } else {
+            None
+        }
+    }
+    pub fn preflight(&self, queue: &[Step]) -> Result<()> {
+        ensure!(!queue.is_empty(), "Нет фаз для запуска");
+        if !self.dry_run {
+            ensure!(self.repo_root.join("env.sh").is_file(), "Нет env.sh")
+        }
+        for st in queue {
+            let e = &self.view().plan.tests[st.test_idx].entry;
+            ensure!(
+                self.repo_root.join(&e.file).is_file(),
+                "Нет скрипта {}",
+                e.file
+            );
+            if self.dry_run {
+                continue;
+            }
+            if e.id == "rolling-upgrade" {
+                let path = match self.env("ROLLING_UPGRADE_DIST") {
+                    "" => "dist/ydbd-package.tar.xz",
+                    path => path,
+                };
+                ensure!(
+                    self.repo_root.join(path).is_file(),
+                    "Обновление YDB: нет архива {path}"
+                );
+            }
+            let keys: &[&str] = match e.id.as_str() {
+                "dc-partition" => &["CHAOS_DC_PARTITION_HOOK"],
+                "disk-replace-smaller" => &["CHAOS_SMALL_DISK_HOOK"],
+                "storage-rolling-restart" => {
+                    &["CHAOS_STORAGE_ROLLING_HOSTS", "CHAOS_STORAGE_HEALTH_HOOK"]
+                }
+                _ => &[],
+            };
+            for &k in keys {
+                let value = self.env(k);
+                ensure!(!value.is_empty(), "{}: не задано {k}", e.id);
+                if k == "CHAOS_STORAGE_ROLLING_HOSTS" {
+                    ensure!(
+                        value.split_whitespace().count() >= 2,
+                        "Нужны два узла для последовательного перезапуска"
+                    )
+                } else if value == "builtin" {
+                    let required: &[&str] = match k {
+                        "CHAOS_SMALL_DISK_HOOK" => &[
+                            "CHAOS_SMALL_DISK_DEVICE",
+                            "CHAOS_SMALL_DISK_PARTUUID",
+                            "CHAOS_ORIGINAL_DISK_PARTUUID",
+                        ],
+                        "CHAOS_DC_PARTITION_HOOK" => {
+                            &["DC_HOSTS", "DC_ALT_HOSTS", "CHAOS_DC_THIRD_HOST"]
+                        }
+                        "CHAOS_STORAGE_HEALTH_HOOK" => &["DC_HOSTS", "DC_ALT_HOSTS"],
+                        _ => unreachable!(),
+                    };
+                    for key in required {
+                        ensure!(!self.env(key).is_empty(), "{}: не задано {key}", e.id);
+                    }
+                } else {
+                    ensure!(value.starts_with('/'), "Для {k} нужен абсолютный путь")
+                }
+            }
+        }
+        Ok(())
     }
 }
-
-#[allow(dead_code)]
-pub const TICK: Duration = Duration::from_millis(250);
-
+impl View {
+    pub fn select_enabled(&mut self) {
+        self.selected = self.plan.tests.iter().map(|t| t.enabled).collect()
+    }
+}
+pub fn scope_name(scope: Scope) -> &'static str {
+    match scope {
+        Scope::Node => "Узел",
+        Scope::Dc => "ЦОД",
+        Scope::DcAlt => "ЦОД 2",
+    }
+}
+pub fn duration(s: u64) -> String {
+    format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+}
 /// Читает env.sh и возвращает map KEY → value.
 /// Поддерживает простые присвоения и bash-массивы (join через пробел).
 pub fn parse_env_sh(path: &Path) -> HashMap<String, String> {
     let mut map = HashMap::new();
-    let Ok(text) = std::fs::read_to_string(path) else { return map; };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return map;
+    };
 
     let mut iter = text.lines().peekable();
     while let Some(line) = iter.next() {
         let trimmed = line.trim();
         // Пропускаем комментарии, пустые строки и команды
-        if trimmed.is_empty() || trimmed.starts_with('#') { continue; }
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
 
         // Убираем необязательный префикс export
         let trimmed = trimmed.strip_prefix("export ").unwrap_or(trimmed);
 
-        let Some(eq_pos) = trimmed.find('=') else { continue; };
+        let Some(eq_pos) = trimmed.find('=') else {
+            continue;
+        };
         let key = trimmed[..eq_pos].trim().to_string();
-        if key.contains(' ') || key.is_empty() { continue; }
+        if key.contains(' ') || key.is_empty() {
+            continue;
+        }
         let val_part = trimmed[eq_pos + 1..].trim();
+        if key.contains("TOKEN") || key.contains("PASSWORD") || key.contains("SECRET") {
+            continue;
+        }
 
         // Массив: KEY=( или KEY=(item...
         if val_part.starts_with('(') {
             let mut items: Vec<String> = Vec::new();
             let first_line = val_part.trim_start_matches('(');
-            let (done, tail) = collect_array_items(first_line, &mut items);
+            let done = collect_array_items(first_line, &mut items);
             if !done {
                 for cont in iter.by_ref() {
-                    let (done, _) = collect_array_items(cont.trim(), &mut items);
-                    if done { break; }
-                    let _ = tail;
+                    let done = collect_array_items(cont.trim(), &mut items);
+                    if done {
+                        break;
+                    }
                 }
             }
             map.insert(key, items.join(" "));
@@ -338,15 +522,16 @@ pub fn parse_env_sh(path: &Path) -> HashMap<String, String> {
         }
 
         // Простое значение (возможно в кавычках)
-        let value = strip_quotes(val_part)
-            .split('#').next().unwrap_or("").trim().to_string();
+        let value = strip_quotes(val_part.split(" #").next().unwrap_or("").trim())
+            .trim()
+            .to_string();
         map.insert(key, value);
     }
     map
 }
 
-fn collect_array_items(s: &str, items: &mut Vec<String>) -> (bool, &'static str) {
-    let s = s.trim();
+fn collect_array_items(s: &str, items: &mut Vec<String>) -> bool {
+    let s = s.split('#').next().unwrap_or("").trim();
     // Есть закрывающая скобка?
     let (body, done) = if let Some(pos) = s.find(')') {
         (&s[..pos], true)
@@ -359,12 +544,14 @@ fn collect_array_items(s: &str, items: &mut Vec<String>) -> (bool, &'static str)
             items.push(t.to_string());
         }
     }
-    (done, "")
+    done
 }
 
 fn strip_quotes(s: &str) -> &str {
-    if (s.starts_with('"') && s.ends_with('"')) ||
-       (s.starts_with('\'') && s.ends_with('\'')) {
+    if s.len() < 2 {
+        return s;
+    }
+    if (s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')) {
         &s[1..s.len() - 1]
     } else {
         s

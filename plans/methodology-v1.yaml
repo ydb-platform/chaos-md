@@ -1,0 +1,45 @@
+name: Методика хаос-тестирования v1
+description: Проверки нехватки ресурсов, отказов диска, сети, процессов и узлов.
+
+defaults:
+  scope: [node, dc]
+  duration:
+    node: 600
+    dc: 600
+  pause_between_phases: 0
+  pause_between_tests: 1200
+
+tests:
+  - number: "01"
+    scenario: cpu-load
+  - number: "02"
+    scenario: mem-load
+  - number: "03"
+    scenario: disk-fail
+  - number: "04"
+    scenario: net-delay
+  - number: "05"
+    scenario: net-loss
+  - number: "06"
+    name: Изоляция узла
+    scenario: net-drop
+    scope: [node]
+  - number: "07"
+    scenario: net-bw
+  - number: "08"
+    scenario: proc-freeze
+    scope: [node]
+  - number: "09"
+    scenario: proc-kill
+    scope: [node]
+    params:
+      restart: true
+  - number: "10"
+    scenario: rolling-upgrade
+  - number: "11"
+    name: Изоляция ЦОД
+    scenario: net-drop
+    scope: [dc]
+  - number: "12"
+    scenario: server-stop
+    scope: [node]

@@ -1,0 +1,16 @@
+id	group	legacy	scopes	nemesis	title
+cpu-load	resource	01	node,dc,dc_alt	blade	Нагрузка на процессор
+mem-load	resource	02	node,dc,dc_alt	blade	Нагрузка на память
+disk-fail	disk	03	node	disk	Отказ диска
+disk-replace-smaller	disk	-	node	guarded	Замена диска на меньший
+net-delay	network	04	node,dc	tc	Задержка сети
+net-loss	network	05	node,dc	tc	Потеря пакетов
+net-drop	network	06	node,dc	iptables	Сетевая изоляция
+net-bw	network	07	node,dc	tc	Ограничение полосы
+dc-partition	network	-	dc	guarded	Разрыв связи между ЦОД
+proc-freeze	process	08	node,dc	proc	Приостановка процессов
+proc-kill	process	09	node,dc	proc	Завершение процессов
+rolling-upgrade	maintenance	10	node	systemd	Обновление YDB
+storage-rolling-restart	maintenance	-	node	systemd	Перезапуск узлов хранения
+server-stop	infrastructure	12	node,dc,dc_alt	systemd	Остановка служб YDB
+dc-plus-node-kill	infrastructure	13	-	proc	Отказ ЦОД и узла

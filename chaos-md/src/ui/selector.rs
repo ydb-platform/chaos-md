@@ -1,271 +1,293 @@
-//! Левая колонка: чекбоксы тестов, фазы, два поля времени, кнопка Start.
-
-use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
-use ratatui::Frame;
-
-use crate::app::{App, Focus, RunnerStatus, SelectorItem};
-use crate::catalog::CATALOG;
-use crate::queue::Step;
-use crate::theme;
-
-pub fn draw(f: &mut Frame, app: &App, area: Rect) {
-    let focused = app.focus == Focus::Selector;
-    let block = Block::default()
-        .title(Span::styled(" ♦ Тесты ", theme::block_title(focused)))
-        .borders(Borders::ALL)
-        .border_style(theme::block_border(focused));
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-
-    let items = SelectorItem::all();
-    let mut lines: Vec<Line> = Vec::with_capacity(items.len() + 4);
-    let cur = app.current_selector_item();
-    let width = inner.width as usize;
-
-    // «Сейчас исполняющийся» тест — только когда шаг это реально Run/Teardown.
-    // На Pause не возвращаем предыдущий тест, чтобы он не светился как «▶».
-    let current_test_idx = match &app.runner {
-        RunnerStatus::Running { step_idx, .. } => {
-            app.queue.get(*step_idx).and_then(|st| match st {
-                Step::Run { test_idx, .. } => Some(*test_idx),
-                Step::Teardown { test_idx } => Some(*test_idx),
-                Step::Pause { .. } => None,
-            })
+use super::*;
+use crate::{
+    catalog::Scope,
+    input::{values, TIMES},
+    plan::Overrides,
+};
+pub fn field(text: &str, edit: Option<&FieldEdit>, width: usize) -> Vec<Span<'static>> {
+    if let Some(e) = edit {
+        let mut result = Vec::new();
+        let pad = width.saturating_sub(e.text.len() + 1);
+        let start = (e.cursor + 1).saturating_sub(width);
+        result.push(Span::styled(" ".repeat(pad), fg(BG).bg(WARN)));
+        for (i, ch) in e
+            .text
+            .chars()
+            .chain([' '])
+            .enumerate()
+            .skip(start)
+            .take(width)
+        {
+            let color = if i == e.cursor || e.pristine && i < e.text.len() {
+                fg(WARN).bg(BG)
+            } else {
+                fg(BG).bg(WARN)
+            };
+            result.push(Span::styled(ch.to_string(), color))
         }
-        _ => None,
-    };
-
-    // На паузе — ID следующего теста (чтобы показать «☐ в очереди» иконкой).
-    let pause_next_idx: Option<usize> = match &app.runner {
-        RunnerStatus::Running { step_idx, .. } => match app.queue.get(*step_idx) {
-            Some(Step::Pause { .. }) => app
-                .queue
-                .iter()
-                .skip(*step_idx + 1)
-                .find_map(|st| match st {
-                    Step::Run { test_idx, .. } => Some(*test_idx),
-                    _ => None,
-                }),
-            _ => None,
-        },
-        _ => None,
-    };
-
-    lines.push(Line::raw(""));
-
-    if app.dry_run {
-        lines.push(Line::from(Span::styled(
-            "  - DRY-RUN режим",
-            Style::default()
-                .fg(theme::WARN_OR_DEFAULT)
-                .add_modifier(Modifier::BOLD),
-        )));
+        result
+    } else {
+        vec![Span::styled(format!("{text:>width$}"), fg(TEXT).bg(BAR))]
     }
-
-    for (i, item) in items.iter().enumerate() {
-        let is_cur = focused && *item == cur;
-        match item {
-            SelectorItem::Test(idx) => {
-                let e = &CATALOG[*idx];
-                let is_running = current_test_idx == Some(*idx);
-                let is_pause_target = pause_next_idx == Some(*idx);
-                let mark = if is_running {
-                    "▶"
-                } else if is_pause_target {
-                    "⏸"
-                } else if app.finished_tests[*idx] {
-                    "✓"
-                } else if app.selected[*idx] {
-                    "☑"
-                } else {
-                    "☐"
-                };
-                let text = format!(" {} {} {}", mark, e.id, e.title);
-                lines.push(highlight(
-                    text,
-                    is_cur || is_running,
-                    width,
-                    app.selected[*idx],
-                    app.finished_tests[*idx],
-                    is_running,
-                ));
+}
+fn check(on: bool) -> Span<'static> {
+    if on {
+        Span::styled("[*]", bold(OK))
+    } else {
+        Span::styled("[ ]", fg(DIM))
+    }
+}
+fn pointer(active: bool) -> Span<'static> {
+    if !active {
+        return Span::raw(" ");
+    }
+    let phase = Local::now().timestamp_millis().rem_euclid(2400) as f64 / 2400.0;
+    let light = (1.0 + (std::f64::consts::TAU * phase).cos()) / 2.0;
+    let color = Color::Rgb(255, 181 + (48.0 * light) as u8, 68 + (88.0 * light) as u8);
+    Span::styled("❯", bold(color))
+}
+pub fn draw(f: &mut Frame, a: &App, r: Rect, has_steps: bool) {
+    let v = a.view();
+    let focused = matches!(a.focus, Focus::Tests | Focus::Params | Focus::Start);
+    let width = r.width as usize - 12;
+    let mut cap = fit(&v.plan.name, width);
+    if cap != v.plan.name {
+        let suffix = v.plan.name.split_whitespace().last().unwrap_or_default();
+        let n = suffix.chars().count();
+        if n < width / 2 {
+            cap = format!("{} {}", fit(&v.plan.name, width - n - 1), suffix)
+        }
+    }
+    let inner = panel(
+        f,
+        r,
+        &format!("{}  {}/{}", cap, v.count(), v.plan.tests.len()),
+        focused,
+    );
+    let h = inner.height - 11;
+    let rows = v.rows();
+    let selected = a.focus == Focus::Tests;
+    let current = a
+        .running_step()
+        .and_then(|(s, _)| (s.kind == Kind::Run).then_some(s.test_idx));
+    let cursor = if selected {
+        v.cursor
+    } else {
+        current
+            .and_then(|i| rows.iter().position(|row| *row == Row::Test(i)))
+            .unwrap_or(v.cursor)
+    };
+    let max_offset = rows.len().saturating_sub(h as usize);
+    let offset = cursor.saturating_sub(h as usize / 2).min(max_offset);
+    let w = inner.width as usize;
+    for (y, row) in rows.iter().enumerate().skip(offset).take(h as usize) {
+        let active = selected && v.cursor == y;
+        let mut parts = vec![pointer(active)];
+        match row {
+            Row::Group(g) => {
+                let title = v
+                    .plan
+                    .tests
+                    .iter()
+                    .find(|t| t.entry.group == *g)
+                    .unwrap()
+                    .entry
+                    .group_title();
+                parts.push(Span::styled(
+                    format!("{} {title}", if v.folded.contains(g) { "▶" } else { "▼" }),
+                    bold(ACCENT),
+                ))
             }
-            SelectorItem::PhaseNode => {
-                if matches!(items.get(i.saturating_sub(1)), Some(SelectorItem::Test(_))) {
-                    lines.push(Line::raw(""));
-                    lines.push(Line::from(Span::styled(" Фазы:", theme::dim())));
+            Row::Test(i) => {
+                let t = &v.plan.tests[*i];
+                if current == Some(*i) {
+                    parts[0] = Span::styled("▶", bold(OK))
                 }
-                let mark = if app.phases.node { "☑" } else { "☐" };
-                lines.push(highlight(format!(" {} узел", mark), is_cur, width, app.phases.node, false, false));
-            }
-            SelectorItem::PhaseDc => {
-                let mark = if app.phases.dc { "☑" } else { "☐" };
-                lines.push(highlight(format!(" {} ЦОД", mark), is_cur, width, app.phases.dc, false, false));
-            }
-            SelectorItem::TimeTest => {
-                lines.push(Line::raw(""));
-                lines.push(time_line(
-                    "Время:",
-                    app.time_test_s,
-                    is_cur,
-                    is_cur && app.time_field_pristine,
-                    width,
-                ));
-            }
-            SelectorItem::TimeWait => {
-                lines.push(time_line(
-                    "Пауза:",
-                    app.time_wait_s,
-                    is_cur,
-                    is_cur && app.time_field_pristine,
-                    width,
-                ));
-            }
-            SelectorItem::DryRun => {
-                lines.push(Line::raw(""));
-                let mark = if app.dry_run { "☑" } else { "☐" };
-                lines.push(highlight(format!(" {} Пустой прогон", mark), is_cur, width, app.dry_run, false, false));
-            }
-            SelectorItem::Start => {
-                lines.push(Line::raw(""));
-                lines.push(Line::raw(""));
-                let (label, style) = if app.is_running() {
-                    if is_cur {
-                        (
-                            "▏  СТОП  ▕",
-                            Style::default()
-                                .bg(theme::ERR)
-                                .fg(ratatui::style::Color::White)
-                                .add_modifier(Modifier::BOLD)
-                                .add_modifier(Modifier::REVERSED),
-                        )
-                    } else {
-                        (
-                            "▏  СТОП  ▕",
-                            Style::default()
-                                .bg(theme::ERR)
-                                .fg(ratatui::style::Color::Black)
-                                .add_modifier(Modifier::BOLD),
-                        )
-                    }
-                } else if is_cur {
-                    (
-                        "[ ЗАПУСК ]",
-                        Style::default()
-                            .bg(theme::FOCUS)
-                            .fg(theme::FOCUS_FG)
-                            .add_modifier(Modifier::BOLD),
-                    )
+                parts.push(if t.enabled {
+                    check(v.selected[*i])
                 } else {
-                    (
-                        "[ ЗАПУСК ]",
-                        Style::default()
-                            .bg(theme::OK_DIM)
-                            .fg(ratatui::style::Color::White)
-                            .add_modifier(Modifier::BOLD),
-                    )
-                };
-
-                let label_width = label.chars().count();
-                let left_pad = width.saturating_sub(label_width) / 2;
-                let right_pad = width.saturating_sub(label_width + left_pad);
-                let mut spans = vec![Span::raw(" ".repeat(left_pad))];
-                spans.push(Span::styled(label, style));
-                spans.push(Span::raw(" ".repeat(right_pad)));
-                lines.push(Line::from(spans));
+                    Span::styled("[-]", fg(DIM))
+                });
+                let over = t.settings != Overrides::default() || !t.params.is_empty();
+                parts.push(Span::raw(" "));
+                parts.push(Span::styled(
+                    format!(
+                        "{:<width$}",
+                        fit(&t.label(), w - 5 - usize::from(over)),
+                        width = w - 5 - usize::from(over)
+                    ),
+                    fg(if t.enabled { TEXT } else { DIM }),
+                ));
+                if over {
+                    parts.push(Span::styled("+", bold(WARN)))
+                }
             }
         }
+        let l = Line::from(parts);
+        line(
+            f,
+            inner,
+            (y - offset) as u16,
+            if active {
+                l.style(bold(TEXT).bg(FOCUS))
+            } else {
+                l
+            },
+        )
     }
-
-    let p = Paragraph::new(lines);
-    f.render_widget(p, inner);
-}
-
-fn highlight(text: String, focused: bool, width: usize, selected: bool, is_finished: bool, is_running: bool) -> Line<'static> {
-    let padded = format!(" {:<width$}", text, width = width.saturating_sub(1));
-    if is_running {
-        Line::from(Span::styled(
-            padded,
-            Style::default()
-                .fg(theme::ACCENT)
-                .add_modifier(ratatui::style::Modifier::BOLD),
-        ))
-    } else if focused {
-        Line::from(Span::styled(
-            padded,
-            Style::default()
-                .bg(theme::FOCUS)
-                .fg(theme::FOCUS_FG),
-        ))
-    } else if is_finished {
-        Line::from(Span::styled(
-            padded,
-            Style::default().fg(theme::OK),
-        ))
-    } else if selected {
-        Line::from(Span::styled(
-            padded,
-            Style::default().fg(theme::OK),
-        ))
+    let id = match (selected, a.running_step()) {
+        (false, Some((s, _))) => s.scenario.as_str(),
+        _ => a.current().map_or("", |t| t.entry.id.as_str()),
+    };
+    scrollbar(
+        f,
+        Rect::new(r.x, inner.y, r.width, h),
+        offset,
+        max_offset,
+        if selected { ACCENT } else { DIM },
+    );
+    line(f, inner, h, Line::styled(fit(id, w), fg(DIM)));
+    line(
+        f,
+        inner,
+        h + 1,
+        Line::styled(
+            format!("─ Параметры прогона {}", "─".repeat(w.saturating_sub(20))),
+            bold(ACCENT),
+        ),
+    );
+    let p = if a.focus == Focus::Params {
+        a.param
     } else {
-        Line::from(Span::raw(padded))
-    }
-}
-
-fn time_line(
-    label: &'static str,
-    value: u32,
-    focused: bool,
-    pristine: bool,
-    width: usize,
-) -> Line<'static> {
-    let val_str = format!(" {:>4} ", value);
-    let seconds_str = "▏сек.";
-
-    let mut spans = vec![Span::styled(format!("  {}▕", label), Style::default())];
-
-    if focused {
-        spans[0] = Span::styled(
-            format!("  {}▕", label),
-            Style::default().bg(theme::FOCUS).fg(theme::FOCUS_FG),
+        usize::MAX
+    };
+    let s = &v.plan.defaults;
+    let controls = inner.inner(Margin::new(1, 0));
+    let cw = controls.width as usize;
+    let alt = s.scope.contains(&Scope::DcAlt);
+    let col_width = controls.width / if alt { 3 } else { 2 };
+    for (i, sc) in [Scope::Node, Scope::Dc].into_iter().enumerate() {
+        let active = p == i;
+        let x = i as u16 * col_width;
+        let row = Line::from(vec![
+            pointer(active),
+            check(s.scope.contains(&sc)),
+            Span::raw(format!(" {} ", scope_name(sc))),
+        ]);
+        line(
+            f,
+            Rect::new(
+                controls.x + x,
+                controls.y,
+                controls.width - x,
+                controls.height,
+            ),
+            h + 2,
+            if active {
+                row.style(bold(TEXT).bg(FOCUS))
+            } else {
+                row
+            },
         );
-        // Pristine — значение «выделено», DOS-стиль: чёрный текст на ярко-жёлтом фоне.
-        // Не-pristine (редактирование) — белый текст на тёмном фоне, как «открытое» поле.
-        let val_style = if pristine {
-            Style::default()
-                .bg(theme::WARN_OR_DEFAULT)
-                .fg(ratatui::style::Color::Black)
-                .add_modifier(ratatui::style::Modifier::BOLD)
-        } else {
-            Style::default()
-                .bg(ratatui::style::Color::White)
-                .fg(ratatui::style::Color::Black)
-        };
-        spans.push(Span::styled(val_str, val_style));
-        spans.push(Span::styled(
-            seconds_str,
-            Style::default().bg(theme::FOCUS).fg(theme::FOCUS_FG),
-        ));
-
-        let current_len: usize = spans.iter().map(|s| s.content.chars().count()).sum();
-        if current_len < width {
-            spans.push(Span::styled(
-                " ".repeat(width - current_len),
-                Style::default().bg(theme::FOCUS),
-            ));
-        }
-    } else {
-        spans.push(Span::styled(
-            val_str,
-            Style::default()
-                .bg(theme::CYBER_GRAY)
-                .fg(ratatui::style::Color::White),
-        ));
-        spans.push(Span::raw(seconds_str));
     }
-
-    Line::from(spans)
+    if alt {
+        let x = 2 * col_width;
+        line(
+            f,
+            Rect::new(
+                controls.x + x,
+                controls.y,
+                controls.width - x,
+                controls.height,
+            ),
+            h + 2,
+            Line::styled(" +ЦОД 2", fg(WARN)),
+        )
+    }
+    for (j, val) in values(s).iter().enumerate() {
+        let active = p == 2 + j;
+        let mut text = vec![
+            pointer(active),
+            Span::raw(format!(" {:<width$}", TIMES[j], width = cw - 12)),
+        ];
+        text.extend(field(
+            &val.to_string(),
+            if active { a.edit.as_ref() } else { None },
+            8,
+        ));
+        text.push(Span::raw(" с"));
+        line(
+            f,
+            controls,
+            h + 3 + j as u16,
+            Line::from(text).style(if active { fg(TEXT).bg(FOCUS) } else { fg(TEXT) }),
+        )
+    }
+    line(
+        f,
+        controls,
+        h + 7,
+        Line::from(vec![
+            pointer(p == 6),
+            check(a.dry_run),
+            Span::styled(
+                if a.force_dry {
+                    " Пробный прогон (фикс)"
+                } else {
+                    " Пробный прогон"
+                },
+                if p == 6 {
+                    bold(TEXT).bg(FOCUS)
+                } else {
+                    fg(TEXT)
+                },
+            ),
+        ]),
+    );
+    let c = if a.is_running() {
+        ERR
+    } else if has_steps {
+        OK
+    } else {
+        DIM
+    };
+    let label = if a.stop_teardown_running {
+        "Восстановление"
+    } else if a.is_running() {
+        "■ Остановить [S]"
+    } else if a.dry_run {
+        "▶ Пробный прогон [S]"
+    } else {
+        "▶ Запустить [S]"
+    };
+    let title = if a.focus == Focus::Start {
+        format!("› {label} ‹")
+    } else {
+        label.into()
+    };
+    let button = w - 3;
+    let shadow = if a.is_running() {
+        Color::Rgb(98, 49, 67)
+    } else if has_steps {
+        Color::Rgb(32, 85, 79)
+    } else {
+        BAR
+    };
+    line(
+        f,
+        inner,
+        inner.height - 2,
+        Line::from(vec![
+            Span::styled("▐", fg(c)),
+            Span::styled(format!("{title:^button$}"), bold(BG).bg(c)),
+            Span::styled("▌", fg(c).bg(shadow)),
+            Span::styled("▖", fg(shadow)),
+        ]),
+    );
+    line(
+        f,
+        inner,
+        inner.height - 1,
+        Line::styled(format!(" ▝{}▘", "▀".repeat(button)), fg(shadow)),
+    );
 }

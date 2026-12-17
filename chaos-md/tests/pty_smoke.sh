@@ -1,265 +1,130 @@
 #!/usr/bin/env bash
-# PTY smoke-тест chaos-md через tmux.
-#
-# Запускает приложение в --dry-run, шлёт серию клавиш, на каждом шаге снимает
-# буфер экрана и проверяет ключевые подстроки. Это «глазами пользователя»
-# проверка реального TUI, в отличие от unit-тестов с TestBackend.
-#
-# Использование:
-#   chaos-md/tests/pty_smoke.sh
-#
-# Зависимости: tmux, собранный бинарь chaos-md/target/release/chaos-md.
-#
-# Перед прогоном бэкапим .chaos-md-state.json в корне репозитория и кладём
-# детерминированный — иначе результаты зависят от прошлых сессий.
-
+# Проверяем настоящий терминал только с локальными заглушками вместо сценариев.
 set -euo pipefail
-
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-BIN="${ROOT}/chaos-md/target/release/chaos-md"
-LOG_DIR="${ROOT}/chaos-md/target/tmp/smoke"
-STATE_FILE="${ROOT}/.chaos-md-state.json"
-STATE_BAK=""
-
-mkdir -p "${LOG_DIR}"
-
-if [[ ! -x "${BIN}" ]]; then
-    echo "Нет бинарника ${BIN}; собери: cargo build --release" >&2
-    exit 1
-fi
-
-# Сохраняем существующий state и кладём пустой (всё false).
-if [[ -f "${STATE_FILE}" ]]; then
-    STATE_BAK="${STATE_FILE}.bak.$$"
-    cp "${STATE_FILE}" "${STATE_BAK}"
-fi
-write_state() {
-    cat > "${STATE_FILE}" <<JSON
-{
-  "selected": [false, false, false, false, false, false, false, false, false, false, false, false],
-  "phases_node": true,
-  "phases_dc": false,
-  "phases_dc_alt": false,
-  "dry_run": true,
-  "time_test_s": 1200,
-  "time_wait_s": 600
-}
-JSON
-}
-
-SESSIONS=()
-cleanup() {
-    for s in "${SESSIONS[@]}"; do
-        tmux kill-session -t "${s}" 2>/dev/null || true
-    done
-    if [[ -n "${STATE_BAK}" ]]; then
-        mv "${STATE_BAK}" "${STATE_FILE}"
-    else
-        rm -f "${STATE_FILE}"
-    fi
-}
-trap cleanup EXIT
-
+root="$(cd "$(dirname "$0")/../.." && pwd)"
+bin="${1:-${CARGO_TARGET_DIR:-$root/out/target}/release/chaos-md}"
+[[ "$bin" == /* ]] || bin="$PWD/$bin"
+[[ -x "$bin" ]] || { echo "Не найден $bin" >&2; exit 1; }
+mkdir -p "$root/out"
+tmp=$(mktemp -d "$root/out/terminal.XXXXXX")
+cd "$tmp"
+cp "$root/catalog.tsv" .
+mkdir plans
+cp "$root"/plans/methodology-v*.yaml plans/
+ln -s "$root/docs" docs
+printf 'STAND_NAME="Учебный стенд"\nCLUSTER_HOSTS=(alpha beta gamma)\n' > env.sh
+while IFS=$'\t' read -r slug group rest; do
+    [[ "$slug" != id ]] || continue
+    mkdir -p "scenarios/$group"
+    cat > "scenarios/$group/$slug.sh" <<'STUB'
+printf '%s %s\n' "$0" "$*" >> calls
+echo "Локальная проверка: $*"
+case " $* " in
+    *" -D "*) exit 0 ;;
+    *) exec sleep 45 ;;
+esac
+STUB
+done < catalog.tsv
+# Новый сервер не читает пользовательские настройки и не затрагивает сессии оператора.
+mux() { tmux -2 -S "$tmp/tty.sock" -f /dev/null "$@"; }
+trap 'mux kill-server 2>/dev/null || true' EXIT
+mux new-session -d -x 135 -y 39 -s test -c "$tmp" "unset NO_COLOR; export TERM=tmux-256color; exec '$bin' --root '$tmp'"
+echo "$tmp"
+send() { mux send-keys -t test "$@"; sleep 0.18; }
 snap() {
-    local sess="$1" name="$2"
-    tmux capture-pane -p -t "${sess}" > "${LOG_DIR}/${name}.txt"
-    printf "  snap → %s\n" "${LOG_DIR}/${name}.txt"
+    local i
+    for i in {1..25}; do
+        mux capture-pane -pt test > "$1.txt"
+        if grep -Fq -- "$2" "$1.txt"; then
+            mux capture-pane -pet test > "$1.ansi"
+            return
+        fi
+        sleep 0.12
+    done
+    cat "$1.txt"; echo "Не найдено: $2" >&2; exit 1
 }
-
-assert_contains() {
-    local file="$1" needle="$2" label="$3"
-    if ! grep -qF -- "${needle}" "${file}"; then
-        echo "FAIL [${label}]: ожидали «${needle}» в ${file}" >&2
-        cat "${file}" >&2
-        exit 1
-    fi
-    printf "  ok   [%s] contains «%s»\n" "${label}" "${needle}"
-}
-
-assert_absent() {
-    local file="$1" needle="$2" label="$3"
-    if grep -qF -- "${needle}" "${file}"; then
-        echo "FAIL [${label}]: НЕ ожидали «${needle}» в ${file}" >&2
-        exit 1
-    fi
-    printf "  ok   [%s] absent «%s»\n" "${label}" "${needle}"
-}
-
-new_session() {
-    local sess="$1"
-    tmux new-session -d -s "${sess}" -x 120 -y 40 \
-        "${BIN}" --root "${ROOT}" --dry-run
-    SESSIONS+=("${sess}")
-    sleep 0.5
-}
-
-# ═══════════════════════════════════════════════════════════════════════════
-# SCENARIO 1: чистая навигация, диалоги
-# ═══════════════════════════════════════════════════════════════════════════
-write_state
-S1="chaos-md-smoke-$$-1"
-new_session "${S1}"
-
-echo "== Idle =="
-snap "${S1}" 01_idle
-assert_contains "${LOG_DIR}/01_idle.txt" "Тесты"   "idle: selector title"
-assert_contains "${LOG_DIR}/01_idle.txt" "ЗАПУСК"  "idle: start button"
-assert_contains "${LOG_DIR}/01_idle.txt" "DRY-RUN" "idle: dry-run banner"
-assert_contains "${LOG_DIR}/01_idle.txt" "01 cpu"  "idle: first test"
-assert_contains "${LOG_DIR}/01_idle.txt" "12 server" "idle: last test"
-assert_contains "${LOG_DIR}/01_idle.txt" "Tab"     "idle: status bar Tab"
-
-echo "== Config dialog =="
-tmux send-keys -t "${S1}" "i"
-sleep 0.3
-snap "${S1}" 02_config
-assert_contains "${LOG_DIR}/02_config.txt" "Configuration" "config dialog title"
-assert_contains "${LOG_DIR}/02_config.txt" "Repo root"     "config: repo root row"
-
-tmux send-keys -t "${S1}" "Escape"
-sleep 0.25
-snap "${S1}" 03_config_closed
-assert_absent "${LOG_DIR}/03_config_closed.txt" "Configuration" "config closed"
-
-echo "== Select test via Space =="
-# Курсор уже на 01 (после загрузки чистого state). Просто пробел.
-tmux send-keys -t "${S1}" " "
-sleep 0.3
-snap "${S1}" 04_first_selected
-assert_contains "${LOG_DIR}/04_first_selected.txt" "☑ 01" "first test marked"
-
-echo "== Tab cycles through subgroups =="
-# Tab #1: TestList → TimeFields. Курсор переезжает на «Время:».
-tmux send-keys -t "${S1}" "Tab"
-sleep 0.3
-snap "${S1}" 05_tab1_time_fields
-assert_contains "${LOG_DIR}/05_tab1_time_fields.txt" "Время:" "Tab 1: still in selector, TimeFields"
-
-# DOS-ввод: 5 → значение становится 5 (заменяет, а не дописывает к 1200)
-tmux send-keys -t "${S1}" "5"
-sleep 0.2
-snap "${S1}" 06_dos_input
-assert_contains "${LOG_DIR}/06_dos_input.txt" "Время:▕    5 ▏" "DOS input: first digit replaced 1200 with 5"
-
-# Дописываем
-tmux send-keys -t "${S1}" "0"
-sleep 0.2
-snap "${S1}" 07_dos_append
-assert_contains "${LOG_DIR}/07_dos_append.txt" "Время:▕   50 ▏" "DOS input: subsequent digit appends"
-
-# Enter → переход на TimeWait
-tmux send-keys -t "${S1}" "Enter"
-sleep 0.2
-tmux send-keys -t "${S1}" "7"
-sleep 0.2
-snap "${S1}" 08_enter_to_next_field
-assert_contains "${LOG_DIR}/08_enter_to_next_field.txt" "Пауза:▕    7 ▏" "Enter moved to TimeWait, digit replaced"
-
-# Tab #2: TimeFields → StartButton
-tmux send-keys -t "${S1}" "Tab"
-sleep 0.3
-snap "${S1}" 09_tab2_start
-assert_contains "${LOG_DIR}/09_tab2_start.txt" "ЗАПУСК" "Tab 2: cursor on Start button"
-
-# Tab #3: StartButton → Log
-tmux send-keys -t "${S1}" "Tab"
-sleep 0.3
-snap "${S1}" 10_tab3_log
-# В Log-фокусе селектор не сбросился
-assert_contains "${LOG_DIR}/10_tab3_log.txt" "☑ 01" "Tab 3: in Log, selection persists"
-
-echo "== Quit from idle =="
-tmux send-keys -t "${S1}" "q"
-sleep 0.5
-if tmux has-session -t "${S1}" 2>/dev/null; then
-    echo "FAIL: q в idle не закрыл приложение"
-    snap "${S1}" 99_after_q
-    exit 1
-fi
-echo "  ok   приложение закрылось"
-
-# ═══════════════════════════════════════════════════════════════════════════
-# SCENARIO 2: Running → Stop confirm → cancel → confirm
-# ═══════════════════════════════════════════════════════════════════════════
-echo "== Running → Stop confirm =="
-write_state
-# Включим test 01 и поставим короткое время
-cat > "${STATE_FILE}" <<JSON
-{
-  "selected": [true, false, false, false, false, false, false, false, false, false, false, false],
-  "phases_node": true,
-  "phases_dc": false,
-  "phases_dc_alt": false,
-  "dry_run": true,
-  "time_test_s": 30,
-  "time_wait_s": 1
-}
-JSON
-
-S2="chaos-md-smoke-$$-2"
-new_session "${S2}"
-snap "${S2}" 10_idle_pre
-assert_contains "${LOG_DIR}/10_idle_pre.txt" "☑ 01" "test 01 preselected"
-
-# Запустить через глобальный S
-tmux send-keys -t "${S2}" "S"
-sleep 1.2
-snap "${S2}" 11_running
-assert_contains "${LOG_DIR}/11_running.txt" "СТОП" "running: button shows СТОП"
-# Статус-бар тоже должен переключиться на «Стоп!»
-assert_contains "${LOG_DIR}/11_running.txt" "Стоп!" "running: status bar shows Стоп!"
-
-# Открыть подтверждение остановки через глобальный S
-tmux send-keys -t "${S2}" "S"
-sleep 0.4
-snap "${S2}" 12_stop_confirm
-assert_contains "${LOG_DIR}/12_stop_confirm.txt" "Остановить хаос" "stop confirm dialog visible"
-assert_contains "${LOG_DIR}/12_stop_confirm.txt" "y / Enter" "stop confirm shows hints"
-
-# Отменить
-tmux send-keys -t "${S2}" "Escape"
-sleep 0.4
-snap "${S2}" 13_stop_cancelled
-assert_absent  "${LOG_DIR}/13_stop_cancelled.txt" "Остановить хаос?" "stop confirm closed"
-assert_contains "${LOG_DIR}/13_stop_cancelled.txt" "СТОП" "still running after cancel"
-
-# Реально остановить
-tmux send-keys -t "${S2}" "S"
-sleep 0.3
-tmux send-keys -t "${S2}" "y"
-sleep 2.0
-snap "${S2}" 14_stop_requested
-assert_contains "${LOG_DIR}/14_stop_requested.txt" "запрошена остановка" "stop kicked in"
-# Должен запуститься teardown-шаг
-assert_contains "${LOG_DIR}/14_stop_requested.txt" "teardown" "teardown step started"
-# Timeline должен показать CHAOS_CANCEL
-assert_contains "${LOG_DIR}/14_stop_requested.txt" "CHAOS_CANCEL" "timeline has CHAOS_CANCEL"
-
-# ═══════════════════════════════════════════════════════════════════════════
-# SCENARIO 3: Quit confirmation visible during running
-# ═══════════════════════════════════════════════════════════════════════════
-echo "== Quit confirm during running =="
-S3="chaos-md-smoke-$$-3"
-new_session "${S3}"
-tmux send-keys -t "${S3}" "S"
-sleep 1.0
-tmux send-keys -t "${S3}" "q"
-sleep 0.4
-snap "${S3}" 20_quit_confirm
-assert_contains "${LOG_DIR}/20_quit_confirm.txt" "Выйти из приложения" "quit hint visible"
-assert_contains "${LOG_DIR}/20_quit_confirm.txt" "подтвердить" "quit confirm text"
-
-tmux send-keys -t "${S3}" "n"
-sleep 0.4
-snap "${S3}" 21_quit_cancelled
-assert_absent "${LOG_DIR}/21_quit_cancelled.txt" "Выйти из приложения" "quit prompt cleared"
-
-# Финальный выход через y. Принудительно завершаем сессию, так как
-# teardown в dry-run может работать долго.
-tmux kill-session -t "${S3}" 2>/dev/null || true
-tmux kill-session -t "${S2}" 2>/dev/null || true
-
-echo
-echo "PTY smoke: PASS"
-echo "Скриншоты: ${LOG_DIR}"
+snap idle 'Каталог'
+# Пережидаем смену секунды и проверяем, что курсор не уходит на часы.
+for i in {1..12}; do
+    [[ $(mux display-message -pt test '#{cursor_x}:#{cursor_y}:#{cursor_flag}') == '0:38:0' ]]
+    sleep 0.1
+done
+send Space
+snap catalog '[*] Нагрузка на процессор'
+send h
+snap keys 'Горячие клавиши'
+send i
+snap config 'Настройки · только просмотр'
+send t
+snap description 'Предварительные условия'
+send Escape
+send p
+snap plans 'Выбор плана'
+send Down Enter
+snap plan 'Методика хаос-тестирования v2'
+send Down Down Space Down Space Down Down Down Down Down Space
+snap phases 'фаз: 3'
+send End Space
+snap last 'Перезапуск узлов'
+mux resize-window -t test -x 120 -y 28
+snap listbar '^'
+[[ $(mux display-message -pt test '#{cursor_x}:#{cursor_y}:#{cursor_flag}') == '0:27:0' ]]
+send t
+snap textbar 'Назначение'
+grep -Fq '^' textbar.txt
+send End
+snap textend 'Наблюдение на узел'
+send Escape
+mux resize-window -t test -x 135 -y 39
+snap fits 'Методика хаос-тестирования v2'
+send Home Space Down Space s
+snap testqueue 'Запустить пробный прогон?'
+send Right Enter
+snap overflow 'Прогон завершён'
+[[ $(grep -Fc '^' overflow.txt) -eq 2 ]]
+send Tab Tab Tab Home
+snap logtop '01 Нагрузка на процессор'
+send Tab End
+snap queueend '15 Перезапуск узлов хранения'
+[[ ! -e calls ]]
+send K v
+mux resize-window -t test -x 120 -y 28
+snap catalogbar '^'
+mux resize-window -t test -x 135 -y 39
+send e
+snap editor 'Параметры теста'
+send Escape
+send End Down Right
+snap scopes '❯[*] ЦОД'
+send Down 4 5 Enter
+snap timing '45 с'
+send s
+snap dry 'Запустить пробный прогон?'
+send Right Enter
+snap preview 'Прогон завершён'
+[[ ! -e calls ]]
+send 5 Down 5 Enter
+send End Space Down
+snap button '› ▶ Запустить [S] ‹'
+send Enter
+snap confirm 'Запустить испытания?'
+send Right Enter
+snap running 'Всего  █'
+grep -q 'Фаза   █' running.txt
+grep -q '^║cpu-load ' running.txt
+mux resize-window -t test -x 80 -y 23
+snap compact 'Фаза   █'
+mux resize-window -t test -x 135 -y 39
+snap wide 'Очередь запуска'
+send q
+snap quit 'Остановить испытания и выйти?'
+send Escape
+send s
+snap stop 'Остановить испытания?'
+send Right Enter
+snap stopped 'Прогон остановлен'
+grep -q -- '-1 -D' calls
+[[ $(wc -l < calls) -eq 2 ]]
+send q
+[[ -s .chaos-md-views.json ]]
+echo 'PTY smoke: PASS'
