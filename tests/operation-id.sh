@@ -6,6 +6,7 @@ BASH_BIN="${BASH:-bash}"
 SANDBOX="$(mktemp -d)"
 trap 'rm -rf "${SANDBOX}"' EXIT
 mkdir -p "${SANDBOX}/lib" "${SANDBOX}/nemesis"
+cp -R "${ROOT}/scenarios" "${SANDBOX}/"
 cp "${ROOT}/04-net-delay.sh" "${SANDBOX}/"
 for library in operation.sh json.sh cli.sh hosts.sh util.sh test_runner.sh; do
     cp "${ROOT}/lib/${library}" "${SANDBOX}/lib/${library}"

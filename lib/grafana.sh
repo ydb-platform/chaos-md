@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Аннотации Grafana — открытие/закрытие региональной аннотации на интервал хаоса.
-# Без GRAFANA_URL / GRAFANA_TOKEN всё превращается в no-op.
+# В пробном прогоне не отправляем аннотации и не трогаем чужой открытый регион.
 #
 # Используется через timeline.sh: log_tl CHAOS_START / CHAOS_END / CHAOS_CANCEL.
 # ID открытой аннотации хранится в /tmp/grafana-chaos-<test_name>.id.
@@ -24,18 +24,16 @@ _grafana_json_text() {
 # Открыть регион. Сохраняет id для дальнейшего close.
 grafana_region_open() {
     local test_name="$1" text="$2"
-    [[ -z "${GRAFANA_URL:-}" ]] && return 0
+    [[ -z "${GRAFANA_URL:-}" || "${CHAOS_DRY_RUN:-false}" == true ]] && return 0
 
     local time_ms id_file payload response annot_id dashboard_field=""
     time_ms="$(_grafana_time_ms)"
     id_file="$(_grafana_id_file "${test_name}")"
-    local chaos_tag="chaos"
-    [[ "${CHAOS_DRY_RUN:-false}" == "true" ]] && chaos_tag="chaos-dry"
     if [[ -n "${GRAFANA_DASHBOARD_UID:-}" ]]; then
         dashboard_field="$(printf ',"dashboardUID":%s' "$(_grafana_json_text "${GRAFANA_DASHBOARD_UID}")")"
     fi
-    payload="$(printf '{"time":%s,"timeEnd":%s,"tags":["%s","%s"],"text":%s%s}' \
-        "${time_ms}" "${time_ms}" "${chaos_tag}" "${test_name}" "$(_grafana_json_text "${text}")" "${dashboard_field}")"
+    payload="$(printf '{"time":%s,"timeEnd":%s,"tags":["chaos","%s"],"text":%s%s}' \
+        "${time_ms}" "${time_ms}" "${test_name}" "$(_grafana_json_text "${text}")" "${dashboard_field}")"
 
     response=$(curl -sfk --max-time 5 \
         -XPOST "${GRAFANA_URL}/api/annotations" \
@@ -52,7 +50,7 @@ grafana_region_open() {
 # Закрыть регион.
 grafana_region_close() {
     local test_name="$1"
-    [[ -z "${GRAFANA_URL:-}" ]] && return 0
+    [[ -z "${GRAFANA_URL:-}" || "${CHAOS_DRY_RUN:-false}" == true ]] && return 0
 
     local id_file annot_id time_end
     id_file="$(_grafana_id_file "${test_name}")"

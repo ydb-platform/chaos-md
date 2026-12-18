@@ -1,8 +1,10 @@
-//! Каталог хаос-тестов. Хардкод: 12 записей, стабильно.
+//! Реестр доступных сценариев. Номера старых скриптов не определяют порядок запуска.
+use anyhow::{bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::{fmt, fs, path::Path};
 
-use std::fmt;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Scope {
     Node,
     Dc,
@@ -10,7 +12,6 @@ pub enum Scope {
 }
 
 impl Scope {
-    /// Флаг для bash-теста: -1 / -4 / -A.
     pub fn flag(self) -> &'static str {
         match self {
             Scope::Node => "-1",
@@ -18,6 +19,7 @@ impl Scope {
             Scope::DcAlt => "-A",
         }
     }
+
     pub fn label(self) -> &'static str {
         match self {
             Scope::Node => "node",
@@ -33,32 +35,118 @@ impl fmt::Display for Scope {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Debug)]
 pub struct TestEntry {
-    pub id: &'static str,
-    pub file: &'static str,
-    pub title: &'static str,
-    pub nemesis: &'static str,
-    pub scopes: &'static [Scope],
-    /// Нужен ли явный -D после прогона всех фаз (хаос «висит» — типично blade, tc).
-    pub needs_teardown: bool,
+    pub id: String,
+    pub group: String,
+    pub legacy: String,
+    pub file: String,
+    pub title: String,
+    pub nemesis: String,
+    /// Пусто, если сценарий сам собирает составную группу узлов.
+    pub scopes: Vec<Scope>,
 }
 
-pub const CATALOG: &[TestEntry] = &[
-    TestEntry { id: "01", file: "01-cpu-load.sh",        title: "cpu load",      nemesis: "blade",    scopes: &[Scope::Node, Scope::Dc, Scope::DcAlt], needs_teardown: true  },
-    TestEntry { id: "02", file: "02-mem-load.sh",        title: "mem load",      nemesis: "blade",    scopes: &[Scope::Node, Scope::Dc, Scope::DcAlt], needs_teardown: true  },
-    TestEntry { id: "03", file: "03-disk-fail.sh",       title: "disk fail",     nemesis: "disk",     scopes: &[Scope::Node],                          needs_teardown: false },
-    TestEntry { id: "04", file: "04-net-delay.sh",       title: "net delay",     nemesis: "tc",       scopes: &[Scope::Node, Scope::Dc],               needs_teardown: true  },
-    TestEntry { id: "05", file: "05-net-loss.sh",        title: "net loss",      nemesis: "tc",       scopes: &[Scope::Node, Scope::Dc],               needs_teardown: true  },
-    TestEntry { id: "06", file: "06-net-drop.sh",        title: "net drop",      nemesis: "iptables", scopes: &[Scope::Node],                          needs_teardown: false },
-    TestEntry { id: "07", file: "07-net-bw.sh",          title: "net bw",        nemesis: "tc",       scopes: &[Scope::Node, Scope::Dc],               needs_teardown: true  },
-    TestEntry { id: "08", file: "08-proc-freeze.sh",     title: "proc freeze",   nemesis: "proc",     scopes: &[Scope::Node],                          needs_teardown: false },
-    TestEntry { id: "09", file: "09-proc-kill.sh",       title: "proc kill",     nemesis: "proc",     scopes: &[Scope::Node],                          needs_teardown: false },
-    TestEntry { id: "10", file: "10-rolling-upgrade.sh", title: "rolling-up",    nemesis: "systemd",  scopes: &[Scope::Node],                          needs_teardown: false },
-    TestEntry { id: "11", file: "11-dc-drop.sh",         title: "dc drop",       nemesis: "iptables", scopes: &[Scope::Dc],                            needs_teardown: false },
-    TestEntry { id: "12", file: "12-server-stop.sh",     title: "server stop",   nemesis: "systemd",  scopes: &[Scope::Node, Scope::Dc, Scope::DcAlt], needs_teardown: false },
-];
+impl TestEntry {
+    pub fn group_title(&self) -> &'static str {
+        match self.group.as_str() {
+            "resource" => "Ресурсы",
+            "disk" => "Диски",
+            "network" => "Сеть",
+            "process" => "Процессы",
+            "maintenance" => "Обслуживание",
+            "infrastructure" => "Инфраструктура",
+            _ => "Прочее",
+        }
+    }
+}
 
-pub fn find_by_id(id: &str) -> Option<usize> {
-    CATALOG.iter().position(|t| t.id == id)
+#[derive(Clone, Debug, Default)]
+pub struct Catalog {
+    pub entries: Vec<TestEntry>,
+}
+
+fn slug(s: &str) -> bool {
+    s.starts_with(|c: char| c.is_ascii_lowercase())
+        && s.bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+}
+
+impl Catalog {
+    pub fn load(root: &Path) -> Result<Self> {
+        let path = root.join("catalog.tsv");
+        let text =
+            fs::read_to_string(&path).with_context(|| format!("Чтение {}", path.display()))?;
+        let mut lines = text.lines();
+        ensure!(
+            lines.next() == Some("id\tgroup\tlegacy\tscopes\tnemesis\ttitle"),
+            "Неверный заголовок catalog.tsv"
+        );
+        let mut entries: Vec<TestEntry> = Vec::new();
+        for (index, line) in lines.enumerate() {
+            let at = index + 2;
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let fields: Vec<_> = line.split('\t').collect();
+            let [id, group, legacy, scopes, nemesis, title] = fields[..] else {
+                bail!("catalog.tsv:{at}: нужны шесть колонок")
+            };
+            ensure!(
+                slug(id)
+                    && slug(group)
+                    && slug(nemesis)
+                    && !title.trim().is_empty()
+                    && !title.contains(char::is_control),
+                "catalog.tsv:{at}: неверное имя или идентификатор"
+            );
+            ensure!(
+                legacy == "-" || (legacy.len() == 2 && legacy.bytes().all(|c| c.is_ascii_digit())),
+                "catalog.tsv:{at}: неверный номер legacy"
+            );
+            ensure!(
+                !entries
+                    .iter()
+                    .any(|e| e.id == id || (legacy != "-" && e.legacy == legacy)),
+                "catalog.tsv:{at}: повторяется id или legacy"
+            );
+            if entries.last().is_some_and(|e| e.group != group) {
+                ensure!(
+                    !entries.iter().any(|e| e.group == group),
+                    "catalog.tsv:{at}: строки группы {group} должны идти подряд"
+                );
+            }
+            let mut parsed = Vec::new();
+            if scopes != "-" {
+                for s in scopes.split(',') {
+                    let scope = match s {
+                        "node" => Scope::Node,
+                        "dc" => Scope::Dc,
+                        "dc_alt" => Scope::DcAlt,
+                        _ => bail!("catalog.tsv:{at}: неизвестная фаза {s}"),
+                    };
+                    ensure!(
+                        !parsed.contains(&scope),
+                        "catalog.tsv:{at}: повторяется фаза {scope}"
+                    );
+                    parsed.push(scope);
+                }
+            }
+            entries.push(TestEntry {
+                id: id.into(),
+                group: group.into(),
+                title: title.into(),
+                nemesis: nemesis.into(),
+                legacy: if legacy == "-" {
+                    String::new()
+                } else {
+                    legacy.into()
+                },
+                file: format!("scenarios/{group}/{id}.sh"),
+                scopes: parsed,
+            });
+        }
+        ensure!(!entries.is_empty(), "Пустой каталог сценариев");
+        Ok(Self { entries })
+    }
 }

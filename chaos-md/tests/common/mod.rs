@@ -4,7 +4,7 @@
 //! гоняем `input::on_key`, рендерим в `TestBackend` и превращаем буфер в
 //! plain-string «скриншот».
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -16,8 +16,6 @@ use chaos_md::app::App;
 use chaos_md::input::{self, KeyOutcome};
 use chaos_md::ui;
 
-/// Стандартный размер «терминала» в тестах. Соответствует обычной ширине
-/// конфига Chaos MD: 24 (selector) + 40 (centre min) + 23 (right) + бордеры.
 pub const TEST_W: u16 = 110;
 pub const TEST_H: u16 = 38;
 
@@ -26,7 +24,11 @@ pub const TEST_H: u16 = 38;
 pub fn fresh_app() -> App {
     let dir = unique_tmpdir();
     std::fs::create_dir_all(&dir).ok();
-    let mut app = App::new(dir);
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    for path in ["catalog.tsv", "plans", "docs", "scenarios"] {
+        std::os::unix::fs::symlink(root.join(path), dir.join(path)).unwrap();
+    }
+    let mut app = App::new(dir, None).unwrap();
     // По умолчанию dry_run=true. Для большинства тестов оставляем как есть.
     app.dry_run = true;
     app
@@ -40,7 +42,7 @@ fn unique_tmpdir() -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    std::env::temp_dir().join(format!("chaos-md-test-{pid}-{nanos}-{seq}"))
+    Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("chaos-md-test-{pid}-{nanos}-{seq}"))
 }
 
 /// Отправить одну клавишу без модификаторов.
@@ -92,21 +94,4 @@ fn buffer_to_string(buf: &Buffer) -> String {
         out.push('\n');
     }
     out
-}
-
-/// Содержит ли снэпшот заданную подстроку (после нормализации пробелов).
-pub fn contains(snap: &str, needle: &str) -> bool {
-    snap.contains(needle)
-}
-
-/// Сколько раз подстрока встречается.
-pub fn count(snap: &str, needle: &str) -> usize {
-    if needle.is_empty() { return 0; }
-    let mut n = 0usize;
-    let mut start = 0usize;
-    while let Some(p) = snap[start..].find(needle) {
-        n += 1;
-        start += p + needle.len();
-    }
-    n
 }

@@ -30,6 +30,7 @@ MODE_TEARDOWN=false
 MODE_CHECK=false
 MODE_JSON="${MODE_JSON:-false}"
 CHECK_HOST=""
+CHECK_HOST_EXPLICIT=false
 NODE_HOST="${SINGLE_HOST:-}"
 TIMEOUT="${DEFAULT_CHAOS_TIMEOUT:-1200}"
 CHAOS_DRY_RUN="${CHAOS_DRY_RUN:-false}"
@@ -80,7 +81,7 @@ chaos_parse_common() {
             -C|--check)
                 MODE_CHECK=true
                 CHECK_HOST="${SINGLE_HOST:-}"
-                if [[ $# -gt 1 && "$2" != -* ]]; then CHECK_HOST="$2"; shift; fi
+                if [[ $# -gt 1 && "$2" != -* ]]; then CHECK_HOST="$2"; CHECK_HOST_EXPLICIT=true; shift; fi
                 shift ;;
             -h|--help) chaos_usage; exit 0 ;;
             *) CHAOS_REMAINING_ARGS+=("$1"); shift ;;
@@ -144,14 +145,14 @@ EOF
   -H, --host HOST       Переопределить хост для -1
       --hosts h1,h2     Явная группа хостов с приоритетом над -1/-4/-A
       --operation ID    Идентификатор операции (32 строчные hex-цифры)
-  -D, --teardown        Снять хаос (откат). Без -1/-4/-A обрабатываются все хосты из env: NODE_HOST (-H), SINGLE_HOST, DC_HOSTS, DC_ALT_HOSTS и CLUSTER_HOSTS (дедуп).
-  -C, --check [HOST]    Показать состояние (без HOST — ${SINGLE_HOST:-?})
+  -D, --teardown        Снять воздействие. Для снятия на тех же узлах укажите ту же область, что при запуске.
+  -C, --check [HOST]    Проверить состояние выбранных узлов
   -N, --dry-run         Не выполнять ssh/scp; показать только что бы запустилось
       --json            JSON Lines в stdout; человекочитаемый вывод остаётся в stderr
       --capabilities    Показать версию и возможности shell-контракта
 EOF
     else
-        echo "  -C, --check [HOST]    Показать состояние (без HOST — ${SINGLE_HOST:-?})"
+        echo "  -C, --check [HOST]    Показать состояние (без HOST — цели сценария)"
     fi
     echo "  -h, --help            Эта справка"
 

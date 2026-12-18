@@ -24,18 +24,13 @@ mkdir -p "${DIST}"
 ARCHIVE="${DIST}/${NAME}.tar.gz"
 
 RELEASE=(
-    01-cpu-load.sh
-    02-mem-load.sh
-    03-disk-fail.sh
-    04-net-delay.sh
-    05-net-loss.sh
-    06-net-drop.sh
-    07-net-bw.sh
-    08-proc-freeze.sh
-    09-proc-kill.sh
-    10-rolling-upgrade.sh
+    catalog.tsv
+    plans/README.md
+    plans/methodology-v1.yaml
+    plans/methodology-v2.yaml
+    chaos-md/README.md
+    docs/README.md
     11-dc-drop.sh
-    12-server-stop.sh
     README.md
     env.example.sh
     chaos-md.sh
@@ -44,12 +39,34 @@ RELEASE=(
     run-all.sh
     set-net-delay.sh
     setup-blade.sh
+    switch-config.sh
     sync-to-remote.sh
     prepare-hosts.sh
     all-forwards.sh
 )
 # Каталог grafana/ намеренно НЕ входит в дистрибутив: это инструменты для
 # разворачивания мониторинга на стенде, а не часть «продуктовых» chaos-тестов.
+
+# Упаковываем только зарегистрированные сценарии и их методики.
+while IFS=$'\t' read -r id group legacy rest; do
+    [[ -z "$id" || "$id" == '#'* ]] && continue
+    [[ "$id" == id && "$group" == group ]] && continue
+    if [[ ! "$id" =~ ^[a-z0-9][a-z0-9-]*$ || ! "$group" =~ ^[a-z0-9][a-z0-9-]*$ || ! "$legacy" =~ ^(-|[0-9][0-9])$ ]]; then
+        echo "Некорректная запись catalog.tsv: $id" >&2
+        exit 1
+    fi
+    RELEASE+=("scenarios/$group/$id.sh" "docs/$id.md")
+    if [[ "$legacy" != "-" ]]; then RELEASE+=("$legacy-$id.sh"); fi
+done < catalog.tsv
+
+# Исключаем локальные конфигурации, логи и результаты прогонов нагрузки.
+RELEASE+=(
+    workload/{README.md,env.example.sh,defaults.sh,deploy.sh,workload.sh}
+    workload/lib/{log,stats,vm,ydb}.sh
+    workload-portable-tpcc/{README.md,EXPERIMENT.md}
+    workload-portable-tpcc/{analyze-log,build,calibrate-chaos,config,deploy,evaluate-run,measure-window,metrics,run-chaos-suite,staircase,tpcc}.sh
+    workload-portable-tpcc/patches/standalone-drain.patch
+)
 
 for f in "${RELEASE[@]}"; do
     if [[ ! -f "${ROOT}/${f}" ]]; then
@@ -67,8 +84,9 @@ mkdir -p "${PKG}"
 
 echo "Staging: ${PKG}"
 
-# Корневые файлы релиза.
+# Файлы релиза с сохранением относительных путей.
 for f in "${RELEASE[@]}"; do
+    mkdir -p "${PKG}/$(dirname "$f")"
     cp "${ROOT}/${f}" "${PKG}/${f}"
 done
 
@@ -78,25 +96,6 @@ while IFS= read -r f; do
     mkdir -p "${PKG}/$(dirname "${f}")"
     cp "${ROOT}/${f}" "${PKG}/${f}"
 done < <(find lib nemesis -type f -name '*.sh' ! -path '*/\.*' ! -name '._*' 2>/dev/null | sort)
-
-# docs/ — полностью.
-if [[ -d "${ROOT}/docs" ]]; then
-    while IFS= read -r f; do
-        [[ -n "${f}" ]] || continue
-        mkdir -p "${PKG}/$(dirname "${f}")"
-        cp "${ROOT}/${f}" "${PKG}/${f}"
-    done < <(find docs -type f ! -path '*/\.*' ! -name '._*' ! -name '.DS_Store' 2>/dev/null | sort)
-else
-    echo "ПРЕДУПРЕЖДЕНИЕ: каталог docs/ не найден." >&2
-fi
-
-# Включаем только файлы поставки, исключая локальные настройки и результаты прогонов.
-for f in workload/{README.md,env.example.sh,defaults.sh,deploy.sh,workload.sh} workload/lib/*.sh \
-    workload-portable-tpcc/{README.md,EXPERIMENT.md,analyze-log.sh,build.sh,calibrate-chaos.sh,config.sh,deploy.sh,evaluate-run.sh,measure-window.sh,metrics.sh,run-chaos-suite.sh,staircase.sh,tpcc.sh} \
-    workload-portable-tpcc/patches/*.patch; do
-    mkdir -p "${PKG}/$(dirname "$f")"
-    cp "$f" "${PKG}/$f"
-done
 
 # Chaos MD: бинарники — в dist/ внутри пакета (chaos-md.sh ищет ${REPO_ROOT}/dist/chaos-md.*).
 mkdir -p "${PKG}/dist"

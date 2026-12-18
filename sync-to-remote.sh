@@ -93,6 +93,8 @@ RSYNC_ARGS=(
     --exclude '.*'
     --exclude 'private'
     --exclude 'logs/*'
+    --exclude '/out/'
+    --exclude '/target/'
     --exclude 'chaos-md/target'
     --exclude '__pycache__'
     --exclude '.venv-*'

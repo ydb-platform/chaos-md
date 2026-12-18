@@ -4,7 +4,7 @@
 # Linux: статический musl-бинарник из dist/ (make orch, нужен Docker).
 #
 # Опции:
-#   -d, --dev    Запустить через 'cargo run --release' (режим разработки)
+#       --dev    Запустить через 'cargo run --release' (режим разработки)
 #   Остальные аргументы передаются в chaos-md.
 
 set -e
@@ -12,13 +12,9 @@ REPO_ROOT="$(cd "$(dirname "$0")" && pwd)"
 OS="$(uname -s)"
 DEV_MODE=0
 
-if [[ -f "${REPO_ROOT}/env.sh" ]]; then
-    source "${REPO_ROOT}/env.sh"
-fi
-
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        -d|--dev)
+        --dev)
             DEV_MODE=1
             shift
             ;;
@@ -29,8 +25,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ ${DEV_MODE} -eq 1 ]]; then
-    cd "${REPO_ROOT}/chaos-md"
-    exec cargo run --release -- --root "${REPO_ROOT}" "$@"
+    exec cargo run --locked --release --manifest-path "${REPO_ROOT}/Cargo.toml" \
+        --target-dir "${CARGO_TARGET_DIR:-${REPO_ROOT}/out/target}" -- --root "${REPO_ROOT}" "$@"
 fi
 
 arch="$(uname -m)"
@@ -39,7 +35,7 @@ if [[ "${OS}" == "Darwin" ]]; then
     exe="${REPO_ROOT}/dist/chaos-md.darwin_${arch}"
     if [[ ! -f "${exe}" ]]; then
         echo "Нет бинарника: ${exe}" >&2
-        echo "Соберите: make orch   (или: cd chaos-md && cargo build --release)" >&2
+        echo "Для сборки на macOS нужна команда make dev" >&2
         exit 1
     fi
 else

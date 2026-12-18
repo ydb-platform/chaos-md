@@ -78,13 +78,12 @@ GRAFANA_PORT=3000
 
 ## Аннотации chaos-окон в Grafana
 
-Каждый chaos-тест шлёт через `lib/grafana.sh` пару аннотаций (start → end / cancel) с тегами `chaos` и `<имя-теста>`. На дашборде они становятся регионами.
+При реальном запуске тест отправляет через `lib/grafana.sh` пару аннотаций (start → end / cancel) с тегами `chaos` и `<имя-теста>`. На дашборде они становятся регионами. Пробный прогон (`--dry-run`) не создаёт и не закрывает аннотации.
 
 | Событие | Теги | Цвет |
 |---|---|---|
 | `CHAOS_START` → `CHAOS_END` | `chaos`, `<имя-теста>` | красный |
 | `CHAOS_START` → `CHAOS_CANCEL` | `chaos`, `<имя-теста>` | красный |
-| Те же при `--dry-run` | `chaos-dry`, `<имя-теста>` | оранжевый |
 
 Чтобы аннотации появились на ваших дашбордах:
 
@@ -93,7 +92,7 @@ GRAFANA_PORT=3000
    GRAFANA_URL="http://${MON_HOST}:${GRAFANA_PORT}"
    GRAFANA_TOKEN="glsa_xxxxxxxx"
    ```
-2. На каждом дашборде: Settings → Annotations → Add annotation query → tag `chaos` (и `chaos-dry`).
+2. На каждом дашборде: Settings → Annotations → Add annotation query → tag `chaos`.
 
 ---
 

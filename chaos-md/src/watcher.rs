@@ -31,7 +31,12 @@ impl TimelineLine {
         // Используем splitn(5) — последний чанк это «KIND details», т.к. у нас padding.
         let rest = parts.next()?;
         let rest_more = parts.next().unwrap_or("");
-        let combined = format!("{}{}{}", rest, if rest_more.is_empty() { "" } else { " " }, rest_more);
+        let combined = format!(
+            "{}{}{}",
+            rest,
+            if rest_more.is_empty() { "" } else { " " },
+            rest_more
+        );
         let combined = combined.trim_start();
 
         let mut iter = combined.splitn(2, char::is_whitespace);
@@ -97,7 +102,9 @@ pub fn spawn(path: PathBuf, tx: mpsc::UnboundedSender<WatcherEvent>) -> Result<R
     let tx_for_handler = tx.clone();
 
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
-        let Ok(event) = res else { return; };
+        let Ok(event) = res else {
+            return;
+        };
         match event.kind {
             EventKind::Modify(_) | EventKind::Create(_) => {}
             _ => return,
@@ -112,13 +119,17 @@ pub fn spawn(path: PathBuf, tx: mpsc::UnboundedSender<WatcherEvent>) -> Result<R
                 // Файл укоротили (rotate?) — начнём с нуля.
                 offset = 0;
             }
-            if f.seek(SeekFrom::Start(offset)).is_err() { return; }
+            if f.seek(SeekFrom::Start(offset)).is_err() {
+                return;
+            }
             let mut buf = Vec::new();
             if f.read_to_end(&mut buf).is_ok() {
                 offset += buf.len() as u64;
                 let s = String::from_utf8_lossy(&buf);
                 for line in s.split('\n') {
-                    if line.is_empty() { continue; }
+                    if line.is_empty() {
+                        continue;
+                    }
                     if let Some(parsed) = TimelineLine::parse(line) {
                         let _ = tx_for_handler.send(WatcherEvent::Line(parsed));
                     }
@@ -130,7 +141,6 @@ pub fn spawn(path: PathBuf, tx: mpsc::UnboundedSender<WatcherEvent>) -> Result<R
     watcher.watch(&parent, RecursiveMode::NonRecursive)?;
     Ok(watcher)
 }
-
 
 #[cfg(test)]
 mod tests {

@@ -6,13 +6,16 @@ Chaos MD — набор инструментов для проведения у�
 
 Главная ценность этого фреймворка — его независимость и отчуждаемость, он может использоваться на любых стендах, так как не содержит специфических для Яндекса инструментов и зависимостей. Можно взять любую инсталляцию абстрактного кластера YDB и проверить ее на восприимчивость к аномалиям.
 
-Также фреймоврк легко расширяем и спроектирован быть понятным и максимально прозрачным. Внесение хаосов сделано на bash и может быть легко прочитано и изучено.
+Сценарии написаны на Bash.
 
 ## Структура проекта
 
 ```
 .
-├── 01-cpu-load.sh … 12-server-stop.sh   # тонкие сценарии тестов
+├── catalog.tsv                          # перечень сценариев и поддерживаемых фаз
+├── scenarios/<group>/<id>.sh            # сценарии по группам
+├── plans/                               # программы испытаний в YAML
+├── 01-cpu-load.sh … 13-dc-plus-node-kill.sh   # обёртки для совместимости
 ├── env.example.sh                       # образец конфигурации
 ├── env.sh                               # симлинк на активный env-<name>.sh (gitignored)
 ├── switch-config.sh                     # переключение конфигурации стенда
@@ -31,21 +34,22 @@ Chaos MD — набор инструментов для проведения у�
 │   ├── util.sh         — parallel_for_hosts, state_file
 │   └── test_runner.sh  — chaos_run_window: apply → wait_with_timer → teardown
 ├── nemesis/                             # инструменты воздействия
-│   ├── blade.sh        — ChaosBlade (тесты 01, 02)
-│   ├── tc.sh           — Linux tc: netem + tbf (04, 05, 07)
+│   ├── blade.sh        — ChaosBlade (cpu-load, mem-load)
+│   ├── tc.sh           — Linux tc: netem + tbf
 │   ├── tc-remote.sh    — удалённый жизненный цикл tc и аварийное снятие
-│   ├── iptables.sh     — iptables/ip6tables (06, 11)
+│   ├── iptables.sh     — iptables/ip6tables (net-drop)
 │   ├── iptables-remote.sh — удалённое владение цепочками и аварийное снятие
-│   ├── disk.sh         — sysfs disk remove (03)
-│   ├── proc.sh         — сигналы ydbd (08, 09)
-│   └── systemd.sh      — systemctl: stop/restart + rolling upgrade (10, 12)
+│   ├── guarded.sh     — проверка и возврат для сценариев методики v2
+│   ├── disk.sh         — смена метки раздела, перезапуск PDisk или службы хранения
+│   ├── proc.sh         — сигналы процессам СУБД
+│   └── systemd.sh      — systemctl: stop/restart + rolling upgrade
 ├── chaos-md/                            # TUI диспетчер Chaos MD (Rust)
 ├── chaos-md.sh                          # лаунчер TUI из корня репо
 ├── workload/                            # модуль нагрузки YDB (см. workload/README.md)
 ├── grafana/                             # установка стека мониторинга (см. grafana/README.md)
 ├── Makefile                             # сборка Chaos MD: musl x86_64 + aarch64 + macOS
 ├── build.sh                             # упаковка релизного архива в dist/
-├── run-all.sh                           # последовательный прогон всех тестов (headless)
+├── run-all.sh                           # прежняя последовательность без YAML
 ├── rolling-restart.sh                   # плановый роллинг-рестарт кластера
 ├── prepare-hosts.sh                     # подготовка нод: hping3, gdisk, blade
 ├── setup-blade.sh                       # установка ChaosBlade на ноды
@@ -57,13 +61,13 @@ Chaos MD — набор инструментов для проведения у�
 └── logs/                                # *.log + timeline.log (gitignored)
 ```
 
-Каждый тест **тонкий** (~30–80 строк): парсинг общих флагов → выбор хостов → `chaos_announce` → `chaos_run_window apply teardown`. Конкретика хаоса задаётся в самих тестах; инструменты — в `nemesis/`; инфраструктура — в `lib/`.
+Обычный сценарий: парсинг общих флагов → выбор хостов → `chaos_announce` → `chaos_run_window apply teardown`. Конкретика хаоса задаётся в самих тестах; инструменты — в `nemesis/`; инфраструктура — в `lib/`.
 
 ## Быстрый старт
 
 ### Из релизного архива
 
-Скачайте последний релиз со [страницы релизов GitHub](https://github.com/smartlime/chaos-md/releases), распакуйте и запустите:
+Скачайте последний релиз со [страницы релизов GitHub](https://github.com/ydb-platform/chaos-md/releases), распакуйте и запустите:
 
 ```bash
 tar -xzf disarray-YYYY-MM-DD.tar.gz
@@ -71,19 +75,19 @@ cd disarray
 cp env.example.sh env.sh
 # отредактировать env.sh (хосты, порты, интерфейсы, имена юнитов)
 ./prepare-hosts.sh        # подготовить ноды (один раз)
-./01-cpu-load.sh -1 -t 600
+./scenarios/resource/cpu-load.sh -1 -t 600
 ```
 
 ### Из репозитория
 
 ```bash
-git clone https://github.com/smartlime/chaos-md.git
+git clone https://github.com/ydb-platform/chaos-md.git
 cd chaos-md
 cp env.example.sh env-stand.sh
 # отредактировать env-stand.sh под свой стенд
 ./switch-config.sh stand  # создаёт симлинк env.sh → env-stand.sh
 ./prepare-hosts.sh
-./01-cpu-load.sh -1 -t 600
+./scenarios/resource/cpu-load.sh -1 -t 600
 ```
 
 ## Конфигурация стенда
@@ -104,19 +108,24 @@ cp env.example.sh env-stand.sh
 
 | Переменная | Назначение |
 |------------|------------|
+| `STAND_NAME` | Название стенда для диспетчера. Если оно пустое, берётся первый узел из `CLUSTER_HOSTS`, затем `SINGLE_HOST` |
 | `SINGLE_HOST` | Нода для режима `-1` |
 | `DC_HOSTS` | Хосты основного ДЦ для `-4` |
-| `DC_ALT_HOSTS` | Альтернативный ДЦ (флаг `-A` в тестах 01, 02, 12) |
+| `DC_ALT_HOSTS` | Альтернативный ДЦ (флаг `-A` в cpu-load, mem-load и server-stop) |
 | `CLUSTER_HOSTS` | Все ноды (rolling-restart, rolling upgrade, prepare-hosts) |
 | `YDB_PORTS` | Порты интерконнекта; список через запятую, диапазоны `31000:32000` |
 | `DEFAULT_YDBD_BIN` | Путь к бинарнику ydbd на нодах (по умолчанию `/opt/ydb/bin/ydbd`) |
 | `YDBD_STORAGE_SERVICE`, `YDBD_TENANT_SERVICES`, `YDBD_TENANT_UNIT_GLOB` | Имена systemd-юнитов |
 | `YDB_MON_PD_PORT` | Порт мониторинга узла хранения (pdisks/vdisks в Grafana; см. `grafana/README.md`) |
-| `CHAOS_NET_IPV4`, `CHAOS_NET_IPV6` | Включение стеков для tc (04,05,07) и iptables (06,11) |
+| `CHAOS_NET_IPV4`, `CHAOS_NET_IPV6` | Включение стеков для tc и iptables |
 | `CHAOS_TC_STATE_DIR` | Каталог состояния операций tc на ноде (по умолчанию `/var/lib/chaos-md`) |
-| `CHAOS_IPTABLES_CHAIN` | Префикс цепочек операций 06/11 (по умолчанию `YDB_CHAOS_FW`) |
+| `CHAOS_IPTABLES_CHAIN` | Префикс цепочек операций net-drop (по умолчанию `YDB_CHAOS_FW`) |
 | `NET_IFACES`, `NET_IFACES_TABLE` | Список сетевых интерфейсов; таблица «шаблон хоста → список iface» |
 | `CHAOS_BLADE_CPU_LOAD_TEMPLATE` и др. | Шаблоны команд ChaosBlade с плейсхолдерами `@CPU_PERCENT@` и т.д. |
+| `CHAOS_DISK_RESTART_MODE` | Режим перезапуска при [отказе диска](docs/disk-fail.md): `storage`, `pdisk` или `none` |
+| `CHAOS_SMALL_DISK_HOOK` | Способ [замены диска](docs/disk-replace-smaller.md). Режим `builtin` по очереди очищает оба раздела YDB. Нужны `CHAOS_SMALL_DISK_DEVICE`, `CHAOS_SMALL_DISK_PARTUUID` и `CHAOS_ORIGINAL_DISK_PARTUUID` |
+| `CHAOS_DC_PARTITION_HOOK` | Способ [разрыва связи между двумя ЦОД](docs/dc-partition.md). Для `builtin` нужны `CHAOS_DC_THIRD_HOST` и доступный порт `CHAOS_DC_PROBE_PORT` |
+| `CHAOS_STORAGE_ROLLING_HOSTS`, `CHAOS_STORAGE_HEALTH_HOOK` | Узлы и проверка восстановления при [последовательном перезапуске](docs/storage-rolling-restart.md) |
 | `GRAFANA_URL`, `GRAFANA_TOKEN` | Опционально: аннотации хаос-окон в Grafana |
 
 ## Единый CLI всех тестов
@@ -152,8 +161,9 @@ cp env.example.sh env-stand.sh
 `resource-observations-<family>` подтверждает, что команда реализует этот
 формат для указанного семейства ресурсов. Без `--json` команда печатает читаемый текст.
 
-`--check` проверяет все явно заданные `--hosts`. Без `--hosts` применяются
-scope-флаги; без scope используется аргумент `--check HOST` или `SINGLE_HOST`.
+Если сценарий поддерживает `--hosts`, команда `--check` проверяет весь список. Без `--hosts` применяются
+scope-флаги. В общем случае без scope используется аргумент `--check HOST` или `SINGLE_HOST`.
+Сценарии со своей топологией описывают проверку в методике.
 В режиме `--json` успешная проверка возвращает событие `check` и итоговое
 `complete`. Ошибка проверяющей команды возвращает ненулевой код и
 `complete` с `command_failed`. Для blade `-C` считает `Status: Destroyed`
@@ -184,13 +194,15 @@ scope-флаги; без scope используется аргумент `--chec
 
 | Немезис | Тесты | Как снимается |
 |---------|-------|---------------|
-| **blade** | 01, 02 | Встроенный `--timeout` в ChaosBlade; `-D` → `blade destroy` |
-| **tc** | 04, 05, 07 | Таймер восстановления на ноде и адресный teardown по идентификатору операции |
-| **iptables** | 06, 11 | Таймер восстановления на ноде и адресное удаление цепочки операции |
-| **disk** | 03 | Фоновый таймер возврата метки + опц. рестарт storage |
-| **proc** | 08 | Фоновый `SIGCONT` по `-t`; `-D` — немедленный CONT |
-| **proc** | 09 | SIGKILL необратим; `-D` = `systemctl restart` storage |
-| **systemd** | 10, 12 | Фоновый auto-recovery на ноде; `-D` — досрочный подъём |
+| **blade** | cpu-load, mem-load | Встроенный `--timeout` в ChaosBlade; `-D` → `blade destroy` |
+| **tc** | net-delay, net-loss, net-bw | Таймер восстановления на ноде и адресный teardown по идентификатору операции |
+| **iptables** | net-drop | Таймер восстановления на ноде и адресное удаление цепочки операции |
+| **disk** | disk-fail | Таймер возвращает метку. Режим определяет, перезапускать PDisk, службу или не делать перезапуск |
+| **proc** | proc-freeze | Фоновый `SIGCONT` по `-t`; `-D` — немедленный CONT |
+| **proc** | proc-kill, dc-plus-node-kill | `-D` запускает восстановление. Для комбинированного отказа оно действует только на отмеченные узлы |
+| **guarded** | disk-replace-smaller, dc-partition | Скрипт проверяет результат и возвращает исходное состояние. На узле работает резервный таймер. |
+| **systemd** | storage-rolling-restart | Скрипт проверяет восстановление перед следующим узлом. Ключ `-D` не запускает повторный перезапуск. |
+| **systemd** | rolling-upgrade, server-stop | Фоновый auto-recovery на ноде; `-D` — досрочный подъём |
 
 Общая схема для tc и iptables (`chaos_run_window`):
 
@@ -242,9 +254,9 @@ scope-флаги; без scope используется аргумент `--chec
 диске позволяет проверить владельца после загрузки, однако автоматический
 обработчик загрузки пока не установлен.
 
-Ручное снятие: `./NN-....sh -D` (с `-1`/`-4`/`-A`, если нужно ограничить область).
+Ручное снятие: `./scenarios/<group>/<id>.sh -D` (с `-1`/`-4`/`-A`, если нужно ограничить область).
 
-Все нумерованные тесты по умолчанию печатают человекочитаемый вывод. Флаг
+Сценарии по умолчанию печатают человекочитаемый вывод. Флаг
 `--json` оставляет диагностический вывод в stderr и пишет в stdout поток JSON
 Lines схемы 3. Кадры `kind=command` передают стадии команды и итоговый код.
 Тесты tc дополнительно передают кадры `kind=observation` для каждого интерфейса.
@@ -253,52 +265,51 @@ Lines схемы 3. Кадры `kind=command` передают стадии ко
 на всех интерфейсах. Глобальный `teardown` следует только после `clean`.
 Остальные немезисы пока передают только командные кадры.
 
-## TUI диспетчер Chaos MD
+## Программы испытаний
 
-Единый экран для выбора тестов, запуска очереди, наблюдения за PTY-логом, ASCII-часами, статусом немезиса и timeline'ом событий. Сборка и архитектура — в [chaos-md/README.md](chaos-md/README.md).
+[Каталог](docs/README.md#формат-каталога) объединяет сценарии по типам отказов. [План](plans/README.md) выбирает сценарии и задаёт последовательность, номера гипотез, названия, фазы, длительности и паузы. Адреса и доступ к узлам задаются отдельно в `env.sh`.
+
+Поставляются [методика v1](plans/methodology-v1.yaml) с 12 гипотезами и [методика v2](plans/methodology-v2.yaml) с 15. Для трёх дополнительных сценариев v2 нужны настройки стенда. До запуска нужно сверить их с описаниями [замены диска](docs/disk-replace-smaller.md), [разрыва связи между ЦОД](docs/dc-partition.md) и [перезапуска узлов хранения](docs/storage-rolling-restart.md).
+
+Для каждой из трёх гипотез можно явно выбрать встроенный режим (`builtin`) или указать путь к внешней программе. Встроенные проверки диска и групп хранения используют авторизацию клиента YDB на узле воздействия, как при отказе диска в режиме `pdisk`. Проверки целостности данных и клиентских операций подключаются отдельно через `CHAOS_DISK_VERIFY_HOOK` и `CHAOS_DC_WORKLOAD_HOOK`. Без них успешное выполнение сценария не подтверждает корректность клиентских данных.
 
 ```bash
-./chaos-md.sh                                              # интерактивный TUI
-./chaos-md.sh --headless --tests 04,05,11 -t 600 -p 300 --node --dc
-./chaos-md.sh -d --headless --tests 04 -t 5 -p 3 --node   # dry-run без SSH
-./chaos-md.sh --version
+cargo run                                            # запуск из исходников в корне репозитория
+./chaos-md.sh                                        # запуск готового бинарного файла
+./chaos-md.sh --plan plans/methodology-v2.yaml        # открыть план
+./chaos-md.sh --plan plans/methodology-v2.yaml --validate
+./chaos-md.sh --plan plans/methodology-v1.yaml --run --dry-run
 ```
 
-**Dry-run** (`-d`/`--dry-run`): вся цепочка (announce → apply → wait → teardown) без реальных SSH-вызовов. Жёлтые строки показывают, что бы выполнилось; timeline.log пополняется; тикер работает.
+Команда `--validate` проверяет план, но не готовность стенда. Команда `--run` без `--dry-run` применяет воздействия. Управление и сборка описаны в [руководстве диспетчера](chaos-md/README.md).
+
+Старый `run-all.sh` не читает YAML. В нём сохранена прежняя последовательность, включая пропуск обновления при отсутствии архива. Отдельный [отказ ЦОД и узла второго ЦОД](docs/dc-plus-node-kill.md) в методики v1 и v2 не входит. В `run-all.sh` он добавляется только при `RUN_DC_PLUS_NODE=1`.
 
 ### Что требуется в `dist/` для работы тестов
 
 | Файл | Где взять |
 |------|-----------|
 | `chaosblade-<version>-linux-amd64.tar.gz` | [github проекта Chaos Blade](https://github.com/chaosblade-io/chaosblade/releases/tag/v1.8.0) |
-| `ydbd-<version>.tar.xz` _(для теста 10)_ | [ydb.tech :: downloads](https://ydb.tech/docs/ru/downloads/) |
+| `ydbd-<version>.tar.xz` _(для rolling-upgrade)_ | [ydb.tech :: downloads](https://ydb.tech/docs/ru/downloads/) |
 
-`setup-blade.sh` / `prepare-hosts.sh` ищут ChaosBlade-архив сначала рядом с собой, потом в `dist/`. Тест 10 (`rolling-upgrade`) ищет `*.tar.xz` в `dist/` автоматически (или передайте явно через `-f`).
+`setup-blade.sh` / `prepare-hosts.sh` ищут ChaosBlade-архив сначала рядом с собой, потом в `dist/`. Сценарий `rolling-upgrade` использует `ROLLING_UPGRADE_DIST` или `dist/ydbd-package.tar.xz`. Путь можно передать явно через `-f`.
 
 ## Описание тестов
 
-| Тест | Скрипт | Немезис | Описание |
-|------|--------|---------|----------|
-| [01](docs/01-cpu-load.md) | `01-cpu-load.sh` | blade | Нагрузка CPU (ChaosBlade): одна нода / ДЦ / альт. ДЦ |
-| [02](docs/02-mem-load.md) | `02-mem-load.sh` | blade | Нагрузка RAM + page cache (ChaosBlade) |
-| [03](docs/03-disk-fail.md) | `03-disk-fail.sh` | disk | Меняет и возвращает метку раздела. Перезапускает выбранный PDisk или службу хранения. |
-| [04](docs/04-net-delay.md) | `04-net-delay.sh` | tc/netem | Задержка исходящего трафика по портам `YDB_PORTS` (IPv4+IPv6) |
-| [05](docs/05-net-loss.md) | `05-net-loss.sh` | tc/netem | Потеря пакетов на YDB-интерконнекте |
-| [06](docs/06-net-drop.md) | `06-net-drop.sh` | iptables | REJECT/DROP интерконнекта на одной ноде (`--drop` для тихого DROP) |
-| [07](docs/07-net-bw.md) | `07-net-bw.sh` | tc/tbf | Ограничение полосы исходящего трафика |
-| [08](docs/08-proc-freeze.md) | `08-proc-freeze.sh` | proc | Заморозка процессов ydbd (SIGSTOP) |
-| [09](docs/09-proc-kill.md) | `09-proc-kill.sh` | proc | SIGKILL процессов ydbd (`-1` или `-4`; `-r` — restart storage) |
-| [10](docs/10-rolling-upgrade.md) | `10-rolling-upgrade.sh` | systemd | Замена бинарника ydbd из архива; наблюдение; откат |
-| [11](docs/11-dc-drop.md) | `11-dc-drop.sh` | iptables | REJECT/DROP интерконнекта на всём ДЦ |
-| [12](docs/12-server-stop.md) | `12-server-stop.sh` | systemd | Остановка tenant + storage с авто-восстановлением |
+В [таблице соответствия гипотез](docs/README.md#как-найти-гипотезу-по-номеру) можно найти сценарий по номеру из v1 или v2. Номер задаёт план. Каталог и файлы используют постоянные имена без номеров.
+
+Например, [сетевая изоляция](docs/net-drop.md) представлена в каталоге одним сценарием `net-drop`. В плане v2 гипотеза 07 изолирует один узел, а гипотеза 13 изолирует весь ЦОД. В v1 это гипотезы 06 и 11. [Разрыв связи между двумя ЦОД](docs/dc-partition.md) в v2 имеет номер 09 и выполняется другим сценарием.
+
+Старые нумерованные команды сохранены для совместимости. Число в имени команды, журнале, поле `test` протокола JSON Lines или файле состояния не определяет номер в плане. В журнале `timeline.log` для этого служит поле `hypothesis`, для имени сценария служит `scenario`.
 
 ```bash
-./01-cpu-load.sh -1 -p 90 -t 1200 -T 1300  # нагрузка CPU 90% на одной ноде, 20 мин, blade timeout 21:40
-./04-net-delay.sh -4 -d 50 -t 600           # задержка 50 мс на всём ДЦ, 10 мин
-./06-net-drop.sh -1 -t 600                  # сетевая изоляция iptables на одной ноде, 10 мин
-./06-net-drop.sh -1 --drop -t 600           # DROP вместо REJECT
-./10-rolling-upgrade.sh -1 -f ./dist/ydbd-package.tar.xz -t 1200  # rolling upgrade на одной ноде
-./12-server-stop.sh -4 -t 600              # остановка storage+tenant на всём ДЦ, 10 мин
+./scenarios/resource/cpu-load.sh -1 -p 90 -t 1200 -T 1300  # нагрузка CPU 90% на одной ноде, 20 мин, blade timeout 21:40
+./scenarios/network/net-delay.sh -4 -d 50 -t 600           # задержка 50 мс на всём ДЦ, 10 мин
+./scenarios/network/net-drop.sh -1 -t 600                  # сетевая изоляция iptables на одной ноде, 10 мин
+./scenarios/network/net-drop.sh -4 -t 600                  # изоляция всего ЦОД
+./scenarios/network/net-drop.sh -1 --drop -t 600           # DROP вместо REJECT
+./scenarios/maintenance/rolling-upgrade.sh -1 -f ./dist/ydbd-package.tar.xz -t 1200  # rolling upgrade на одной ноде
+./scenarios/infrastructure/server-stop.sh -4 -t 600              # остановка storage+tenant на всём ДЦ, 10 мин
 ```
 
 ## Вспомогательные скрипты
@@ -337,11 +348,11 @@ SSH port-forwarding туннели к стенду: Grafana и YDB monitoring po
 
 ## Общие правила
 
-- Без `-1`/`-4`/`-A` основной сценарий не стартует (предохранитель).
+- Для запуска нужен поддерживаемый ключ фазы (`-1`, `-4`, `-A`) или явная группа, если сценарий разрешает `--hosts`. Сценарий `dc-plus-node-kill` сам формирует группу.
 - `-t` — длительность фазы (секунды); `-D` — досрочное снятие.
 - **`prepare-hosts.sh`** — подготавливает пакеты, blade и архив rolling upgrade.
 - Логи: `logs/<имя>.log`; события для Grafana: `logs/timeline.log`.
-- SSH — без пароля, `BatchMode`. Подключение ограничено `CHAOS_SSH_CONNECT_TIMEOUT=8`, а потерянное соединение обнаруживается через `CHAOS_SSH_SERVER_ALIVE_INTERVAL=5` и `CHAOS_SSH_SERVER_ALIVE_COUNT_MAX=2`. Значения задаются в секундах и должны быть положительными целыми числами. `~/blade` на нодах обязателен для тестов 01 и 02.
+- SSH — без пароля, `BatchMode`. Подключение ограничено `CHAOS_SSH_CONNECT_TIMEOUT=8`, а потерянное соединение обнаруживается через `CHAOS_SSH_SERVER_ALIVE_INTERVAL=5` и `CHAOS_SSH_SERVER_ALIVE_COUNT_MAX=2`. Значения задаются в секундах и должны быть положительными целыми числами. `~/blade` на нодах обязателен для cpu-load и mem-load.
 
 ## Мониторинг
 

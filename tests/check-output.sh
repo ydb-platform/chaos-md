@@ -6,6 +6,7 @@ BASH_BIN="${BASH:-bash}"
 SANDBOX="$(mktemp -d)"
 trap 'rm -rf "${SANDBOX}"' EXIT
 mkdir -p "${SANDBOX}/lib" "${SANDBOX}/nemesis"
+cp -R "${ROOT}/scenarios" "${SANDBOX}/"
 cp "${ROOT}"/[0-9][0-9]-*.sh "${SANDBOX}/"
 for library in operation.sh json.sh cli.sh hosts.sh util.sh test_runner.sh; do
     cp "${ROOT}/lib/${library}" "${SANDBOX}/lib/${library}"
@@ -46,6 +47,14 @@ for script in "${SANDBOX}"/[0-9][0-9]-*.sh; do
     "${BASH_BIN}" "${script}" --check another-node > "${SANDBOX}/stdout"
     [[ "$(cat "${TEST_CALLS}")" == another-node ]]
     [[ "$(cat "${SANDBOX}/stdout")" == 'checked another-node' ]]
+    if [[ "${script##*/}" == 13-dc-plus-node-kill.sh ]]; then
+        : > "${TEST_CALLS}"
+        "${BASH_BIN}" "${script}" --check default-node >/dev/null
+        [[ "$(cat "${TEST_CALLS}")" == default-node ]]
+        : > "${TEST_CALLS}"
+        "${BASH_BIN}" "${script}" --check >/dev/null
+        [[ "$(sort "${TEST_CALLS}")" == $'default-alt\ndefault-dc-a\ndefault-dc-b' ]]
+    fi
     : > "${TEST_CALLS}"
     "${BASH_BIN}" "${script}" --check --dc >/dev/null
     [[ "$(sort "${TEST_CALLS}")" == $'default-dc-a\ndefault-dc-b' ]]
