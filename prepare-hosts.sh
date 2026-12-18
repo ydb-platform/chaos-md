@@ -5,7 +5,7 @@
 # По умолчанию хосты обрабатываются по одному (наглядные логи); см. --parallel.
 #   • пакеты: hping3, gdisk (sgdisk), iproute2/ss (tc), iptables (если есть в репозитории);
 #   • ChaosBlade: архив в ~/dist/, распаковка, симлинк ~/blade -> …/chaosblade-*/blade;
-#   • дистрибутив для теста 10 (rolling upgrade): копия в ~/ как у 10-rolling-upgrade.sh.
+#   • дистрибутив для сценария rolling-upgrade: копия в ~/.
 #
 # Опции отключают шаги. Логи — logs/prepare-hosts.log
 
@@ -31,7 +31,7 @@ usage() {
 Опции:
   --no-blade          Не ставить ChaosBlade
   --no-packages       Не ставить пакеты (hping3, gdisk, iproute2, …)
-  --no-upgrade-dist   Не копировать архив ydbd для теста 10 на хосты
+  --no-upgrade-dist   Не копировать архив ydbd для rolling-upgrade на хосты
   --parallel          Готовить хосты параллельно (по умолчанию — по одному, нагляднее в логе)
   -f, --file PATH     Архив ChaosBlade (по умолчанию: dist/ или корень репозитория)
   -F, --upgrade-file PATH   Явный путь к архиву rolling upgrade (иначе ROLLING_UPGRADE_DIST)

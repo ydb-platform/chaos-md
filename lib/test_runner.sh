@@ -35,7 +35,7 @@ chaos_run_checks() {
 #   - локально ждём TIMEOUT с тикером;
 #   - вызываем teardown_fn (явное снятие; даже если фоновый таймер на хосте уже снял хаос — операция идемпотентна).
 chaos_run_window() {
-    local short="$1" apply_fn="$2" teardown_fn="$3"
+    local short="$1" apply_fn="$2" teardown_fn="$3" wait_fn="${4:-chaos_wait_with_timer}"
     local previous_int previous_term
     previous_int="$(trap -p INT)"
     previous_term="$(trap -p TERM)"
@@ -75,7 +75,7 @@ chaos_run_window() {
     log_tl "CHAOS_START" "${short}  scope=${SCOPE_LABEL}  hosts=${#TARGET_HOSTS[@]}  timeout=${TIMEOUT}s"
 
     log_wait_sec "${TIMEOUT}"
-    if ! chaos_wait_with_timer "${TIMEOUT}" "${short}  ${SCOPE_LABEL}=${#TARGET_HOSTS[@]}h"; then
+    if ! "$wait_fn" "${TIMEOUT}" "${short}  ${SCOPE_LABEL}=${#TARGET_HOSTS[@]}h"; then
         log "Ожидание завершилось досрочно. Хаос снимается."
         if "${teardown_fn}" "${TARGET_HOSTS[@]}"; then
             log_tl "CHAOS_CANCEL" "${short}  scope=${SCOPE_LABEL}  hosts=${#TARGET_HOSTS[@]}  wait interrupted"

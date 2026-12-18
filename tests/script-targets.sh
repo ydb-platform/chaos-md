@@ -6,6 +6,7 @@ BASH_BIN="${2:-bash}"
 SANDBOX="$(mktemp -d)"
 trap 'rm -rf "${SANDBOX}"' EXIT
 mkdir -p "${SANDBOX}/lib" "${SANDBOX}/nemesis"
+cp -R "${ROOT}/scenarios" "${SANDBOX}/"
 
 SCRIPTS=(
     01-cpu-load.sh 02-mem-load.sh 03-disk-fail.sh
@@ -13,7 +14,7 @@ SCRIPTS=(
     08-proc-freeze.sh 09-proc-kill.sh 11-dc-drop.sh
 )
 for script in "${SCRIPTS[@]}"; do cp "${ROOT}/${script}" "${SANDBOX}/${script}"; done
-for library in operation.sh json.sh cli.sh hosts.sh util.sh; do cp "${ROOT}/lib/${library}" "${SANDBOX}/lib/${library}"; done
+for library in operation.sh json.sh cli.sh hosts.sh util.sh test_runner.sh; do cp "${ROOT}/lib/${library}" "${SANDBOX}/lib/${library}"; done
 
 cat > "${SANDBOX}/lib/init.sh" <<'INIT'
 LOG_DIR="${SCRIPT_DIR}"
@@ -31,6 +32,7 @@ source "${SCRIPT_DIR}/lib/json.sh"
 source "${SCRIPT_DIR}/lib/cli.sh"
 source "${SCRIPT_DIR}/lib/hosts.sh"
 source "${SCRIPT_DIR}/lib/util.sh"
+source "${SCRIPT_DIR}/lib/test_runner.sh"
 log() { :; }
 log_tl() { :; }
 log_wait_sec() { :; }
@@ -48,6 +50,8 @@ nemesis_tc_teardown_all() { record_hosts "$@"; }
 NEMESIS
 cat > "${SANDBOX}/nemesis/iptables.sh" <<'NEMESIS'
 nemesis_iptables_teardown_all() { record_hosts "$@"; }
+nemesis_iptables_apply_all() { record_hosts "$@"; }
+nemesis_iptables_check() { record_hosts "$1"; }
 NEMESIS
 cat > "${SANDBOX}/nemesis/disk.sh" <<'NEMESIS'
 nemesis_disk_teardown() { record_hosts "$1"; }
@@ -92,6 +96,29 @@ JSON_OUTPUT="$("${BASH_BIN}" "${SANDBOX}/06-net-drop.sh" --teardown --hosts sele
 [[ "${JSON_OUTPUT}" == *'"event":"complete"'* ]]
 [[ "${JSON_OUTPUT}" == *'"result":"command_succeeded"'* ]]
 printf '06-net-drop.sh: JSON Lines completion passed\n'
+
+for mode in -C -D; do
+    for spec in '06-net-drop.sh' 'scenarios/network/net-drop.sh -1' 'scenarios/network/net-drop.sh -4' '11-dc-drop.sh'; do
+        read -r -a args <<< "$spec"
+        : > "$CALLS"
+        "$BASH_BIN" "${SANDBOX}/${args[0]}" "${args[@]:1}" "$mode"
+        case "$spec" in
+            *-4|11-*) expected=$'default-dc-a\ndefault-dc-b' ;;
+            *) expected=default-node ;;
+        esac
+        [[ $(sort "$CALLS") == "$expected" ]] || { cat "$CALLS"; exit 1; }
+    done
+done
+for flag in -1 -4; do
+    : > "$CALLS"
+    "$BASH_BIN" "$SANDBOX/scenarios/network/net-drop.sh" "$flag" --drop -t 1
+    expected=$'default-node\ndefault-node'
+    if [[ "$flag" == -4 ]]; then expected=$'default-dc-a\ndefault-dc-a\ndefault-dc-b\ndefault-dc-b'; fi
+    [[ $(sort "$CALLS") == "$expected" ]]
+done
+: > "$CALLS"
+if "$BASH_BIN" "$SANDBOX/scenarios/network/net-drop.sh" -1 -4 2>/dev/null; then exit 1; fi
+[[ ! -s "$CALLS" ]]
 
 op=1234567890abcdef1234567890abcdef
 : > "$CALLS"

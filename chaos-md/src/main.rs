@@ -1,291 +1,431 @@
-#![allow(dead_code)]
-
-use std::io::{self, stdout};
-use std::path::PathBuf;
-use std::time::{Duration, Instant};
-
-use anyhow::{Context, Result};
+use anyhow::{bail, ensure, Context, Result};
+use chaos_md::ansi::LogParser;
+use chaos_md::app::{App, CheckDialog, CurrentEvent, Dialog, RunnerStatus};
+use chaos_md::catalog::Scope;
+use chaos_md::input::{self, KeyOutcome};
+use chaos_md::queue::{Kind, Step};
+use chaos_md::runner::{describe, spawn_step, RunnerEvent, Running};
+use chaos_md::watcher::{self, TimelineLine, WatcherEvent};
+use chaos_md::{state, theme as col, ui};
 use chrono::Local;
 use clap::Parser;
 use crossterm::event::{Event, EventStream, KeyEventKind};
-use crossterm::execute;
-use crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
-};
+use crossterm::SynchronizedUpdate;
 use futures::StreamExt;
-use ratatui::backend::CrosstermBackend;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::Terminal;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
-use chaos_md::ansi::LogParser;
-use chaos_md::app::{App, CheckDialog, CurrentEvent, RunnerStatus, SelectorItem};
-use chaos_md::catalog::CATALOG;
-use chaos_md::input::{self, KeyOutcome};
-use chaos_md::queue::{self, Phases, Step};
-use chaos_md::runner::{describe, spawn_step, RunnerEvent, Running};
-use chaos_md::state;
-use chaos_md::theme as col;
-use chaos_md::ui;
-use chaos_md::watcher::{self, TimelineLine, WatcherEvent};
-
-/// События от фоновой команды `./NN-test.sh -C`.
 enum CheckLine {
     Text(String),
     Done,
 }
-
 #[derive(Parser, Debug)]
-#[command(name = "chaos-md", version, about = "TUI for YDB chaos tests")]
+#[command(name = "chaos-md", version, about = "Диспетчер хаос-тестов")]
 struct Cli {
-    /// Корень репозитория (где лежат NN-*.sh, env.sh, lib/, nemesis/).
-    #[arg(long, value_name = "PATH")]
-    root: Option<PathBuf>,
-
-    /// Headless-режим: запустить выбранные тесты без TUI.
     #[arg(long)]
-    headless: bool,
-
-    /// CSV id тестов для headless (например: 04,05,11). По умолчанию — все.
+    root: Option<PathBuf>,
+    /// План YAML вместо каталога.
+    #[arg(long)]
+    plan: Option<PathBuf>,
+    /// Проверить план и показать очередь без запуска.
+    #[arg(long, conflicts_with = "run")]
+    validate: bool,
+    /// Выполнить очередь без интерфейса.
+    #[arg(long, alias = "headless")]
+    run: bool,
+    /// Номера гипотез плана или идентификаторы каталога через запятую.
     #[arg(long)]
     tests: Option<String>,
-
-    /// Длительность фазы -t, секунды.
-    #[arg(short = 't', long, default_value_t = 1200)]
-    time_test: u32,
-
-    /// Пауза между шагами, секунды.
-    #[arg(short = 'p', long, default_value_t = 600)]
-    time_wait: u32,
-
-    /// Включить фазу -1 (node).
-    #[arg(long, default_value_t = true)]
+    /// Длительность каждой фазы в секундах.
+    #[arg(short = 't', long, alias = "time")]
+    time_test: Option<u32>,
+    /// Пауза между тестами в секундах.
+    #[arg(short = 'p', long, alias = "pause")]
+    time_wait: Option<u32>,
+    #[arg(long)]
     node: bool,
-
-    /// Включить фазу -4 (dc).
-    #[arg(long, default_value_t = true)]
+    #[arg(long)]
     dc: bool,
-
-    /// Dry-run: тесты не выполняют ssh/scp, только показывают что бы запустилось.
-    /// Используется для отладки UI и сценариев без реального стенда.
+    /// Только показать очередь и аргументы команд, без сетевых вызовов.
     #[arg(short = 'd', long)]
     dry_run: bool,
+}
+
+fn project_root(explicit: Option<&Path>) -> Result<PathBuf> {
+    if let Some(path) = explicit {
+        return path
+            .canonicalize()
+            .with_context(|| format!("Корень проекта: {}", path.display()));
+    }
+    let cwd = std::env::current_dir()?;
+    // cargo run из подкаталога Rust не меняет рабочий каталог процесса.
+    if !cwd.join("catalog.tsv").exists()
+        && cwd.ends_with("chaos-md")
+        && cwd.join("Cargo.toml").is_file()
+    {
+        if let Some(parent) = cwd.parent().filter(|p| p.join("catalog.tsv").is_file()) {
+            return Ok(parent.to_owned());
+        }
+    }
+    Ok(cwd)
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    let root = match cli.root.clone() {
-        Some(p) => p,
-        None => std::env::current_dir().context("getcwd")?,
-    };
-    let root = root
-        .canonicalize()
-        .with_context(|| format!("canonicalize {root:?}"))?;
-
-    if cli.headless {
-        return run_headless(&cli, &root).await;
+    let root = project_root(cli.root.as_deref())?;
+    let plan = cli
+        .plan
+        .as_ref()
+        .map(|p| if p.exists() { p.clone() } else { root.join(p) });
+    let mut app = App::new(root, plan.as_deref())?;
+    let batch = cli.run || cli.validate;
+    if !batch {
+        if let Err(e) = state::load(&mut app, plan.is_some() || cli.tests.is_some()) {
+            app.message = format!("Ошибка чтения отметок: {e}")
+        }
     }
-    run_tui(&root, cli.dry_run).await
+    app.force_dry = cli.dry_run;
+    app.dry_run = cli.dry_run || !batch || cli.validate;
+    let v = app.view_mut();
+    // Старые команды с номерами не должны расширять воздействие с узла на весь ЦОД.
+    let ids = cli
+        .tests
+        .as_deref()
+        .map(|csv| csv.split(',').map(str::trim).collect::<Vec<_>>());
+    let legacy = v.path.is_none()
+        && ids.as_ref().map_or(batch && !cli.validate, |ids| {
+            ids.iter().all(|id| id.bytes().all(|c| c.is_ascii_digit()))
+        });
+    if legacy {
+        for t in &mut v.plan.tests {
+            if matches!(t.entry.id.as_str(), "proc-freeze" | "proc-kill") {
+                t.settings.scope = Some(vec![Scope::Node]);
+            }
+        }
+        if batch {
+            // В прежней очереди узел и ЦОД запускались в разных местах (06 и 11).
+            if let Some(node) = v.plan.tests.iter_mut().find(|t| t.entry.id == "net-drop") {
+                node.settings.scope = Some(vec![Scope::Node]);
+                let mut dc = node.clone();
+                dc.entry.legacy = "11".into();
+                dc.settings.scope = Some(vec![Scope::Dc]);
+                v.plan.tests.push(dc);
+                v.selected.push(false);
+            }
+            v.plan
+                .tests
+                .sort_by_key(|t| t.entry.legacy.parse::<u8>().unwrap_or(u8::MAX));
+        }
+    }
+    if let Some(ids) = ids {
+        v.selected.fill(false);
+        for &key in &ids {
+            ensure!(!key.is_empty(), "Пустой идентификатор теста");
+            // В каталоге остаётся одна строка даже при выборе обоих старых номеров.
+            if v.path.is_none() && !(legacy && batch) && matches!(key, "06" | "11") {
+                let pos = v
+                    .plan
+                    .tests
+                    .iter()
+                    .position(|t| t.entry.id == "net-drop")
+                    .context("Нет сценария net-drop")?;
+                let scopes = [("06", Scope::Node), ("11", Scope::Dc)]
+                    .into_iter()
+                    .filter_map(|(id, scope)| ids.contains(&id).then_some(scope))
+                    .collect();
+                v.plan.tests[pos].settings.scope = Some(scopes);
+                v.selected[pos] = true;
+                continue;
+            }
+            let pos = v
+                .plan
+                .tests
+                .iter()
+                .position(|t| {
+                    if v.path.is_some() {
+                        t.number == key
+                    } else {
+                        t.entry.id == key || t.entry.legacy == key
+                    }
+                })
+                .with_context(|| format!("Неизвестный тест: {key}"))?;
+            ensure!(v.plan.tests[pos].enabled, "Тест {key} отключён в плане");
+            v.selected[pos] = true;
+        }
+    } else if batch {
+        v.select_enabled();
+        // Старый --headless без списка не должен включать новые отказы автоматически.
+        if v.path.is_none() && !cli.validate {
+            for (s, t) in v.selected.iter_mut().zip(&mut v.plan.tests) {
+                *s = matches!(t.entry.legacy.parse::<u8>(), Ok(1..=12));
+            }
+        }
+    }
+    if let Some(t) = cli.time_test {
+        ensure!(
+            (1..=100000).contains(&t),
+            "Допустимая длительность: 1..100000 с"
+        );
+        v.plan.defaults.node = t;
+        v.plan.defaults.dc = t;
+        for test in &mut v.plan.tests {
+            test.settings.node = None;
+            test.settings.dc = None
+        }
+    }
+    if let Some(p) = cli.time_wait {
+        ensure!(p <= 100000, "Пауза больше 100000 с");
+        v.plan.defaults.pause_between_tests = p;
+        for test in &mut v.plan.tests {
+            test.settings.pause_between_tests = None
+        }
+    }
+    if cli.node || cli.dc {
+        let allowed = |s: &Scope| match s {
+            Scope::Node => cli.node,
+            Scope::Dc => cli.dc,
+            Scope::DcAlt => false,
+        };
+        for (on, test) in v.selected.iter_mut().zip(&mut v.plan.tests) {
+            let phases: Vec<_> = test
+                .effective(&v.plan.defaults)
+                .scope
+                .into_iter()
+                .filter(allowed)
+                .filter(|s| test.entry.scopes.contains(s))
+                .collect();
+            if phases.is_empty() {
+                *on = false
+            } else {
+                test.settings.scope = Some(phases)
+            }
+        }
+        v.plan.defaults.scope.retain(allowed);
+    }
+    if batch {
+        return run_headless(&app, cli.validate).await;
+    }
+    let mut terminal = ratatui::try_init()?;
+    let result = event_loop(&mut terminal, &mut app).await;
+    ratatui::restore();
+    result?;
+    state::save(&app)
 }
 
-// =============================================================================
-// TUI
-// =============================================================================
-
-async fn run_tui(root: &PathBuf, dry_run: bool) -> Result<()> {
-    enable_raw_mode()?;
-    let mut out = stdout();
-    execute!(out, EnterAlternateScreen)?;
-    let backend = CrosstermBackend::new(out);
-    let mut term = Terminal::new(backend)?;
-    term.hide_cursor()?;
-
-    let result = event_loop(&mut term, root, dry_run).await;
-
-    disable_raw_mode()?;
-    execute!(io::stdout(), LeaveAlternateScreen)?;
-    term.show_cursor()?;
-    result
+enum Update {
+    Terminal(Option<io::Result<Event>>),
+    Timeline(TimelineLine),
+    Process(Option<RunnerEvent>),
+    Check(Option<CheckLine>),
 }
 
 async fn event_loop<B: ratatui::backend::Backend>(
     term: &mut Terminal<B>,
-    root: &PathBuf,
-    dry_run: bool,
+    app: &mut App,
 ) -> Result<()> {
-    let mut app = App::new(root.clone());
-    app.dry_run = dry_run;
-    let _ = state::load(root, &mut app);
     let mut log_parser = LogParser::new();
-
     let (wtx, mut wrx) = mpsc::unbounded_channel::<WatcherEvent>();
-    let _watcher_handle = watcher::spawn(app.timeline_path.clone(), wtx)
-        .context("starting timeline watcher")?;
-
-    let mut current_running: Option<Running> = None;
-    let mut current_runner_rx: Option<mpsc::UnboundedReceiver<RunnerEvent>> = None;
-    let mut start_pending = false;
-    let mut check_rx: Option<mpsc::UnboundedReceiver<CheckLine>> = None;
-
+    let _watcher_handle = watcher::spawn(app.timeline_path.clone(), wtx)?;
+    let mut running: Option<Running> = None;
+    let mut rx = None;
+    let mut check_rx = None;
     let mut events = EventStream::new();
-    let mut tick = tokio::time::interval(Duration::from_millis(50)); // 20 FPS для плавной анимации
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
+    let mut tick = tokio::time::interval(Duration::from_millis(150));
+    term.hide_cursor()?;
     loop {
-        if app.force_redraw {
-            app.force_redraw = false;
-            term.clear()?;
-        }
-        term.draw(|f| ui::draw(f, &app))?;
-
-        if app.should_quit {
-            if let Some(r) = &mut current_running {
-                let _ = r.kill();
+        io::stdout().sync_update(|_| {
+            if app.force_redraw {
+                app.force_redraw = false;
+                term.clear()?;
             }
+            let area = term.draw(|f| ui::draw(f, app))?.area;
+            // Некоторые терминалы подсвечивают строку даже у скрытого курсора.
+            term.set_cursor_position((area.x, area.bottom().saturating_sub(1)))
+        })??;
+        if app.should_quit {
             return Ok(());
         }
-
-        // Если очередь готова и Idle — стартуем.
-        if start_pending && matches!(app.runner, RunnerStatus::Idle) && !app.queue.is_empty() {
-            start_pending = false;
-            start_queue(&mut app, &mut current_running, &mut current_runner_rx, term)?;
-        }
-
-        // Запрос на открытие диалога Check.
-        if let Some(test_idx) = app.pending_check.take() {
-            open_check_dialog(&mut app, test_idx, &mut check_rx, root);
-        }
-
-        tokio::select! {
-            biased;
-
-            maybe_evt = events.next() => {
-                if let Some(Ok(Event::Key(k))) = maybe_evt {
-                    if k.kind == KeyEventKind::Press {
-                        let outcome = input::on_key(&mut app, k);
-                        if outcome == KeyOutcome::StartQueue {
-                            app.queue = queue::build(&app.selected, app.phases, app.time_wait_s);
-                            if !app.queue.is_empty() {
-                                app.runner = RunnerStatus::Idle;
-                                start_pending = true;
+        let update = tokio::select! {
+            evt = events.next() => Update::Terminal(evt),
+            Some(WatcherEvent::Line(tl)) = wrx.recv() => Update::Timeline(tl),
+            evt = recv_runner(&mut rx) => Update::Process(evt),
+            evt = recv_check(&mut check_rx) => Update::Check(evt),
+            _ = tick.tick() => continue,
+        };
+        match update {
+            Update::Terminal(evt) => match evt {
+                Some(Ok(Event::Key(k))) if k.kind == KeyEventKind::Press => {
+                    let size = term.size()?;
+                    if size.width < 80 || size.height < 23 {
+                        if k.code == crossterm::event::KeyCode::Char('q') && !app.is_running() {
+                            app.should_quit = true
+                        }
+                        continue;
+                    }
+                    if input::on_key(app, k) == KeyOutcome::StartQueue {
+                        app.log_lines.clear();
+                        app.log_scroll = 0;
+                        app.timeline_lines.clear();
+                        app.timeline_scroll = 0;
+                        app.queue_scroll = 0;
+                        if app.dry_run {
+                            for s in app.queue.clone() {
+                                push_local_log(
+                                    app,
+                                    format!("{}  {}", describe(&s), s.args.join(" ")),
+                                )
+                            }
+                            app.runner = RunnerStatus::Finished {
+                                ok: true,
+                                at: Instant::now(),
+                            };
+                        } else {
+                            app.focus = chaos_md::app::Focus::Start;
+                            launch(app, 0, &mut running, &mut rx, term)?;
+                        }
+                    }
+                    if let Some(i) = app.pending_check.take() {
+                        open_check_dialog(app, i, &mut check_rx)
+                    }
+                    if app.stop_requested
+                        && app
+                            .running_step()
+                            .is_some_and(|(s, _)| s.kind != Kind::Teardown)
+                    {
+                        if let Some(r) = &mut running {
+                            if let Err(e) = r.kill() {
+                                app.message = format!("Не удалось остановить процесс: {e}")
                             }
                         }
                     }
                 }
-            }
-
-            Some(WatcherEvent::Line(tl)) = wrx.recv() => {
-                push_timeline_event(&mut app, tl);
-            }
-
-            maybe_runner_evt = recv_runner(&mut current_runner_rx) => {
-                let step_done = match maybe_runner_evt {
-                    Some(re) => handle_runner_event(&mut app, &mut log_parser, re),
-                    None => current_running.is_some(),
-                };
-                if step_done {
-                    current_running = None;
-                    current_runner_rx = None;
-                    if app.stop_teardown_running {
-                        // Завершился teardown, запущенный по запросу пользователя
-                        app.stop_teardown_running = false;
-                        app.runner = RunnerStatus::Idle;
-                        app.queue.clear();
-                        app.finished_tests.clear();
-                        app.finished_tests.resize(app.selected.len(), false);
-                        push_local_log(&mut app, "[остановлено пользователем]".to_string());
+                None | Some(Err(_)) => {
+                    if let Some(mut r) = running.take() {
+                        let _ = r.kill();
+                        if let Some(s) = app.running_step().and_then(|(s, _)| s.teardown()) {
+                            execute(&app.repo_root, &s).await?;
+                        }
+                    }
+                    bail!("Терминал недоступен")
+                }
+                _ => {}
+            },
+            Update::Timeline(tl) => push_timeline_event(app, tl),
+            Update::Process(evt) => {
+                let ok = matches!(evt, Some(RunnerEvent::Exited { ok: true, .. }));
+                if evt.is_none_or(|e| handle_runner_event(app, &mut log_parser, e)) {
+                    running = None;
+                    rx = None;
+                    if matches!(app.dialog, Some(Dialog::Stop | Dialog::Quit)) {
+                        app.dialog = None
+                    }
+                    let idx = app.step_count().0 - 1;
+                    app.current_event = None;
+                    if app.stop_requested {
+                        app.stop_requested = false;
+                        if let Some(cleanup) = app.queue[idx].teardown() {
+                            app.stop_teardown_running = true;
+                            app.queue = vec![cleanup];
+                            launch(app, 0, &mut running, &mut rx, term)?;
+                        } else {
+                            finish_stop(app, ok || app.queue[idx].kind == Kind::Pause)
+                        }
+                    } else if app.stop_teardown_running {
+                        finish_stop(app, ok)
+                    } else if ok && idx + 1 < app.queue.len() {
+                        launch(app, idx + 1, &mut running, &mut rx, term)?
                     } else {
-                        advance_queue(&mut app, &mut current_running, &mut current_runner_rx, term)?;
-                    }
-                }
-            }
-
-            maybe_check = recv_check(&mut check_rx) => {
-                match maybe_check {
-                    Some(CheckLine::Text(line)) => {
-                        if let Some(d) = &mut app.check_dialog {
-                            d.lines.push(line);
+                        app.runner = RunnerStatus::Finished {
+                            ok,
+                            at: Instant::now(),
+                        };
+                        if !ok {
+                            push_local_log(
+                                app,
+                                "Ошибка. Очередь остановлена, проверьте восстановление.".into(),
+                            )
                         }
                     }
-                    Some(CheckLine::Done) | None => {
-                        if let Some(d) = &mut app.check_dialog {
-                            d.loading = false;
-                        }
-                        check_rx = None;
+                }
+            }
+            Update::Check(evt) => match evt {
+                Some(CheckLine::Text(line)) => {
+                    if let Some(d) = &mut app.check_dialog {
+                        d.lines.push(line)
                     }
                 }
-            }
-
-            _ = tick.tick() => {
-                if app.stop_requested && app.is_running() {
-                    app.stop_requested = false;
-                    request_stop(&mut app, &mut current_running, &mut current_runner_rx, term)?;
+                _ => {
+                    if let Some(d) = &mut app.check_dialog {
+                        d.loading = false
+                    }
+                    check_rx = None
                 }
-            }
+            },
         }
     }
 }
-
-/// Реализация запроса на остановку. Если у текущего шага есть `needs_teardown`,
-/// запускаем `-D` как новый шаг, ставим флаг `stop_teardown_running`.
-/// Иначе сразу Idle.
-fn request_stop<B: ratatui::backend::Backend>(
+fn finish_stop(app: &mut App, ok: bool) {
+    app.stop_teardown_running = false;
+    app.runner = RunnerStatus::Idle;
+    app.queue.clear();
+    app.should_quit = app.quit_after_stop && ok;
+    app.quit_after_stop = false;
+    push_local_log(
+        app,
+        if ok {
+            "Прогон остановлен"
+        } else {
+            "Не удалось снять воздействие!"
+        }
+        .into(),
+    )
+}
+fn launch<B: ratatui::backend::Backend>(
     app: &mut App,
-    current_running: &mut Option<Running>,
-    current_runner_rx: &mut Option<mpsc::UnboundedReceiver<RunnerEvent>>,
-    term: &mut Terminal<B>,
+    idx: usize,
+    running: &mut Option<Running>,
+    rx: &mut Option<mpsc::UnboundedReceiver<RunnerEvent>>,
+    term: &Terminal<B>,
 ) -> Result<()> {
-    // Найдём, какой тест сейчас прогоняется (если есть). Запускаем -D для
-    // ЛЮБОГО Run-шага (а не только needs_teardown), потому что у каждого
-    // bash-теста -D идемпотентен и должен снимать локальные изменения,
-    // даже если основной цикл не оставил «висящий» хаос.
-    let teardown_idx: Option<usize> = if let RunnerStatus::Running { step_idx, .. } = &app.runner {
-        app.queue.get(*step_idx).and_then(|st| match st {
-            Step::Run { test_idx, .. } => Some(*test_idx),
-            Step::Teardown { test_idx } => Some(*test_idx),
-            Step::Pause { .. } => None,
-        })
-    } else { None };
-
-    // Прибиваем текущий процесс.
-    if let Some(r) = current_running.as_mut() {
-        let _ = r.kill();
-    }
-    *current_running = None;
-    *current_runner_rx = None;
-    app.log_current = None;
-    app.chaos_started_at = None;
-    app.current_event = None;
-
-    push_local_log(app, "[запрошена остановка]".to_string());
-
-    if let Some(idx) = teardown_idx {
-        // Запускаем teardown-шаг.
-        app.queue = vec![Step::Teardown { test_idx: idx }];
-        app.runner = RunnerStatus::Running {
-            step_idx: 0,
-            started_at: Instant::now(),
-            started_wall: Local::now(),
-        };
-        app.stop_teardown_running = true;
-        spawn_current(app, current_running, current_runner_rx, term)?;
-    } else {
-        // Нечего сворачивать — сразу Idle.
-        app.runner = RunnerStatus::Idle;
-        app.queue.clear();
-        app.finished_tests.clear();
-        app.finished_tests.resize(app.selected.len(), false);
-        push_local_log(app, "[остановлено пользователем]".to_string());
+    let size = term.size()?;
+    let st = &app.queue[idx];
+    let label = describe(st);
+    let result = spawn_step(
+        &app.repo_root,
+        st,
+        size.width.saturating_sub(65).max(25),
+        size.height.saturating_sub(14).max(8),
+    );
+    push_local_log(app, label);
+    match result {
+        Ok((r, ch)) => {
+            *running = Some(r);
+            *rx = Some(ch);
+            app.runner = RunnerStatus::Running {
+                step_idx: idx,
+                started_at: Instant::now(),
+                started_wall: Local::now(),
+            };
+        }
+        Err(e) => {
+            app.stop_teardown_running = false;
+            app.quit_after_stop = false;
+            app.runner = RunnerStatus::Finished {
+                ok: false,
+                at: Instant::now(),
+            };
+            push_local_log(app, format!("Ошибка запуска: {e}"))
+        }
     }
     Ok(())
 }
-
-/// Выбрать recv() из current_runner_rx, либо вечно ждать.
-async fn recv_runner(
-    rx: &mut Option<mpsc::UnboundedReceiver<RunnerEvent>>,
-) -> Option<RunnerEvent> {
+async fn recv_runner(rx: &mut Option<mpsc::UnboundedReceiver<RunnerEvent>>) -> Option<RunnerEvent> {
     match rx {
         Some(r) => r.recv().await,
         None => std::future::pending::<Option<RunnerEvent>>().await,
@@ -300,115 +440,6 @@ async fn recv_check(rx: &mut Option<mpsc::UnboundedReceiver<CheckLine>>) -> Opti
 }
 
 // =============================================================================
-// Очередь
-// =============================================================================
-
-fn start_queue<B: ratatui::backend::Backend>(
-    app: &mut App,
-    current_running: &mut Option<Running>,
-    current_runner_rx: &mut Option<mpsc::UnboundedReceiver<RunnerEvent>>,
-    term: &mut Terminal<B>,
-) -> Result<()> {
-    if app.queue.is_empty() {
-        return Ok(());
-    }
-    app.log_lines.clear();
-    app.log_current = None;
-    app.timeline_lines.clear();
-    app.runner = RunnerStatus::Running {
-        step_idx: 0,
-        started_at: Instant::now(),
-        started_wall: Local::now(),
-    };
-    spawn_current(app, current_running, current_runner_rx, term)
-}
-
-fn advance_queue<B: ratatui::backend::Backend>(
-    app: &mut App,
-    current_running: &mut Option<Running>,
-    current_runner_rx: &mut Option<mpsc::UnboundedReceiver<RunnerEvent>>,
-    term: &mut Terminal<B>,
-) -> Result<()> {
-    let (step_idx, next_idx) = match &app.runner {
-        RunnerStatus::Running { step_idx, .. } => (*step_idx, step_idx + 1),
-        _ => return Ok(()),
-    };
-
-    if let Some(Step::Run { test_idx, .. }) = app.queue.get(step_idx) {
-        app.finished_tests[*test_idx] = true;
-    }
-
-    if next_idx >= app.queue.len() {
-        app.runner = RunnerStatus::Finished {
-            ok: true,
-            at: Instant::now(),
-        };
-        app.finished_tests.clear();
-        app.finished_tests.resize(app.selected.len(), false);
-        return Ok(());
-    }
-    app.runner = RunnerStatus::Running {
-        step_idx: next_idx,
-        started_at: Instant::now(),
-        started_wall: Local::now(),
-    };
-
-    let test_idx_to_select = app.queue.get(next_idx).and_then(|st| {
-        match st {
-            Step::Run { test_idx, .. } => Some(*test_idx),
-            Step::Pause { after_test_idx, .. } => *after_test_idx,
-            Step::Teardown { test_idx } => Some(*test_idx),
-        }
-    });
-
-    if let Some(test_idx) = test_idx_to_select {
-        let items = SelectorItem::all();
-        for (i, item) in items.iter().enumerate() {
-            if *item == SelectorItem::Test(test_idx) {
-                app.selector_idx = i;
-                break;
-            }
-        }
-    }
-
-    spawn_current(app, current_running, current_runner_rx, term)
-}
-
-fn spawn_current<B: ratatui::backend::Backend>(
-    app: &mut App,
-    current_running: &mut Option<Running>,
-    current_runner_rx: &mut Option<mpsc::UnboundedReceiver<RunnerEvent>>,
-    term: &mut Terminal<B>,
-) -> Result<()> {
-    let RunnerStatus::Running { step_idx, .. } = app.runner else {
-        return Ok(());
-    };
-    let step: Step = app.queue[step_idx].clone();
-
-    let size = term.size()?;
-    let cols = size.width.saturating_sub(28).saturating_sub(24).max(40);
-    let rows = size.height.saturating_sub(11).max(10);
-
-    push_log_line(app, Line::raw(""));
-    push_local_log(app, format!("¤ {}", describe(&step, app.time_test_s)));
-
-    match spawn_step(&app.repo_root, &step, app.time_test_s, app.dry_run, cols, rows) {
-        Ok((running, rx)) => {
-            *current_running = Some(running);
-            *current_runner_rx = Some(rx);
-        }
-        Err(e) => {
-            push_local_log(app, format!("ОШИБКА spawn: {e}"));
-            app.runner = RunnerStatus::Finished {
-                ok: false,
-                at: Instant::now(),
-            };
-        }
-    }
-    Ok(())
-}
-
-/// Возвращает true, если step завершён (Exited).
 fn handle_runner_event(app: &mut App, parser: &mut LogParser, evt: RunnerEvent) -> bool {
     match evt {
         RunnerEvent::Bytes(b) => {
@@ -429,8 +460,7 @@ fn handle_runner_event(app: &mut App, parser: &mut LogParser, evt: RunnerEvent) 
                 app,
                 format!(
                     "[exit code={}{}]",
-                    code.map(|c| c.to_string())
-                        .unwrap_or_else(|| "?".into()),
+                    code.map(|c| c.to_string()).unwrap_or_else(|| "?".into()),
                     if ok { "" } else { ", FAIL" },
                 ),
             );
@@ -446,15 +476,13 @@ fn push_log_line(app: &mut App, line: Line<'static>) {
     if app.log_lines.len() >= app.log_max {
         app.log_lines.pop_front();
     }
-    app.log_lines.push_back(line);
+    app.log_lines.push_back(line.into());
 }
 
 fn push_local_log(app: &mut App, text: String) {
     let line = Line::from(Span::styled(
         text,
-        Style::default()
-            .fg(col::DIM)
-            .add_modifier(Modifier::ITALIC),
+        Style::default().fg(col::DIM).add_modifier(Modifier::ITALIC),
     ));
     push_log_line(app, line);
 }
@@ -484,7 +512,7 @@ fn push_timeline_event(app: &mut App, tl: TimelineLine) {
     if app.timeline_lines.len() >= app.timeline_max {
         app.timeline_lines.pop_front();
     }
-    app.timeline_lines.push_back(line);
+    app.timeline_lines.push_back(line.into());
 
     if tl.kind == "CHAOS_START" {
         let ev: CurrentEvent = tl.to_current_event();
@@ -496,17 +524,14 @@ fn push_timeline_event(app: &mut App, tl: TimelineLine) {
 
 // =============================================================================
 // Check dialog
-// =============================================================================
-
 fn open_check_dialog(
     app: &mut App,
     test_idx: usize,
     check_rx: &mut Option<mpsc::UnboundedReceiver<CheckLine>>,
-    root: &std::path::Path,
 ) {
-    let entry = &CATALOG[test_idx];
+    let entry = app.view().plan.tests[test_idx].entry.clone();
     app.check_dialog = Some(CheckDialog {
-        title: format!("Check: {} {}", entry.id, entry.title),
+        title: format!("Проверка: {} {}", entry.id, entry.title),
         lines: Vec::new(),
         scroll: 0,
         loading: true,
@@ -516,7 +541,7 @@ fn open_check_dialog(
     *check_rx = Some(rx);
 
     let file = format!("./{}", entry.file);
-    let root = root.to_path_buf();
+    let root = app.repo_root.clone();
 
     tokio::task::spawn_blocking(move || {
         use std::process::{Command, Stdio};
@@ -534,7 +559,8 @@ fn open_check_dialog(
                 let _ = tx.send(CheckLine::Text(format!("Ошибка запуска: {e}")));
             }
             Ok(output) => {
-                let combined = [output.stdout, b"\n--- stderr ---\n".to_vec(), output.stderr].concat();
+                let combined =
+                    [output.stdout, b"\n--- stderr ---\n".to_vec(), output.stderr].concat();
                 for line in String::from_utf8_lossy(&combined).lines() {
                     if tx.send(CheckLine::Text(line.to_string())).is_err() {
                         return;
@@ -547,56 +573,67 @@ fn open_check_dialog(
 }
 
 // =============================================================================
-// Headless
-// =============================================================================
-
-async fn run_headless(cli: &Cli, root: &PathBuf) -> Result<()> {
-    use std::io::Write;
-    let mut selected = vec![false; chaos_md::catalog::CATALOG.len()];
-    if let Some(csv) = &cli.tests {
-        for id in csv.split(',') {
-            let id = id.trim();
-            if let Some(i) = chaos_md::catalog::find_by_id(id) {
-                selected[i] = true;
-            } else {
-                eprintln!("Неизвестный test id: {id}");
+async fn execute(root: &Path, st: &Step) -> Result<()> {
+    let (_running, mut rx) = spawn_step(root, st, 120, 30)?;
+    while let Some(evt) = rx.recv().await {
+        match evt {
+            RunnerEvent::Bytes(bytes) => {
+                let _ = io::stdout().write_all(&bytes);
+            }
+            RunnerEvent::Exited { ok, code } => {
+                ensure!(ok, "{}: код {code:?}", st.label);
+                return Ok(());
             }
         }
-    } else {
-        for s in selected.iter_mut() {
-            *s = true;
-        }
     }
-    let phases = Phases {
-        node: cli.node,
-        dc: cli.dc,
-        dc_alt: false,
-    };
-    let queue = queue::build(&selected, phases, cli.time_wait);
-
-    println!("Очередь ({} шагов):", queue.len());
-    for (i, st) in queue.iter().enumerate() {
-        println!("  {}. {}", i + 1, describe(st, cli.time_test));
+    bail!("Потеряно соединение с процессом")
+}
+async fn run_headless(app: &App, validate: bool) -> Result<()> {
+    let q = app.view().queue()?;
+    println!(
+        "{}. Тестов: {}, шагов: {}",
+        app.view().plan.name,
+        app.view().count(),
+        q.len()
+    );
+    for (i, s) in q.iter().enumerate() {
+        println!("{}. {}  {}", i + 1, describe(s), s.args.join(" "))
     }
-    println!();
-
-    for (i, st) in queue.iter().enumerate() {
-        println!("=== [{}/{}] {} ===", i + 1, queue.len(), describe(st, cli.time_test));
-        let _ = std::io::stdout().flush();
-        let (mut running, mut rx) = spawn_step(root, st, cli.time_test, cli.dry_run, 120, 30)?;
-        while let Some(evt) = rx.recv().await {
+    if validate && q.is_empty() {
+        return Ok(());
+    }
+    app.preflight(&q)?;
+    if validate || app.dry_run {
+        return Ok(());
+    }
+    for st in &q {
+        println!("=== {} ===", describe(st));
+        let (mut child, mut rx) = spawn_step(&app.repo_root, st, 120, 30)?;
+        loop {
+            let evt = tokio::select! {
+                _ = tokio::signal::ctrl_c(), if st.kind != Kind::Teardown => {
+                    child.kill()?;
+                    while let Some(e) = rx.recv().await {
+                        if matches!(e, RunnerEvent::Exited { .. }) { break; }
+                    }
+                    if let Some(undo) = st.teardown() {
+                        execute(&app.repo_root, &undo).await?;
+                    }
+                    bail!("Остановлено оператором")
+                }
+                evt = rx.recv() => evt,
+            };
             match evt {
-                RunnerEvent::Bytes(b) => {
-                    std::io::stdout().write_all(&b).ok();
+                Some(RunnerEvent::Bytes(bytes)) => {
+                    let _ = io::stdout().write_all(&bytes);
                 }
-                RunnerEvent::Exited { ok, code } => {
-                    println!("[exit {:?} ok={ok}]", code);
-                    break;
-                }
+                Some(RunnerEvent::Exited { ok: true, .. }) => break,
+                _ => bail!(
+                    "{}: ошибка, очередь остановлена. Проверьте восстановление.",
+                    st.label
+                ),
             }
         }
-        let _ = running.kill();
     }
-    println!("Готово.");
     Ok(())
 }

@@ -8,6 +8,10 @@ RSYNC_DEST="chaos-tests"
 
 # === Топология стенда ===
 
+# Название в шапке диспетчера. Если пусто, берётся первый адрес из CLUSTER_HOSTS
+# или, когда список пуст, SINGLE_HOST.
+STAND_NAME=""
+
 # Хост для тестирования одной ноды
 SINGLE_HOST="ydb-chaos-node-01.example.invalid"
 
@@ -19,7 +23,7 @@ DC_HOSTS=(
     ydb-chaos-node-04.example.invalid
 )
 
-# Альтернативный ДЦ (вторая группа нод). Тест 01: флаг -A / --dc-alt
+# Альтернативный ДЦ (вторая группа нод). Флаг -A / --dc-alt
 DC_ALT_HOSTS=(
     ydb-chaos-node-11.example.invalid
     ydb-chaos-node-12.example.invalid
@@ -65,7 +69,7 @@ NET_IFACES=( )
 
 # Опционально: «pattern|iface1,iface2». Первое совпадение по хосту;
 # «*|…» — если ни один pattern не подошёл. Старое имя: CHAOS_HOST_IFACE_TABLE.
-# Для тестов 06/11 (iptables) и tc: укажите все NIC с межнодевым YDB-трафиком, иначе второй линк не попадёт под правила.
+# Для сценариев iptables и tc: укажите все NIC с межнодевым YDB-трафиком, иначе второй линк не попадёт под правила.
 NET_IFACES_TABLE=(
     "ydb-chaos-node-06.*|enp101s0,enp101s1"
     "*|eth0,eth1"
@@ -78,8 +82,7 @@ DEFAULT_BW_RATE=1
 # Порты YDB-интерконнекта: список и/или диапазоны (пример)
 YDB_PORTS="2135,2136,19001,8765,31000:32000"
 
-# Цепочка для 06/11; имя можно переопределить (раньше в доках фигурировало YDB_FW).
-# Префикс уникальных цепочек операций 06/11. Скрипт ограничивает его до 10 символов.
+# Префикс цепочек операций net-drop. Скрипт ограничивает его до 10 символов.
 CHAOS_IPTABLES_CHAIN="${CHAOS_IPTABLES_CHAIN:-YDB_CHAOS_FW}"
 
 # Если ./blade ругается на флаги — задайте свои шаблоны (плейсхолдеры @CPU_PERCENT@ @MEM_PERCENT@ @MEM_RATE@ @TIMEOUT@).
@@ -113,7 +116,7 @@ CHAOS_DISK_PARTNUM="${CHAOS_DISK_PARTNUM:-1}"
 CHAOS_DISK_LABEL_CHAOS="${CHAOS_DISK_LABEL_CHAOS:-test}"
 CHAOS_DISK_LABEL_NORMAL="${CHAOS_DISK_LABEL_NORMAL:-ydb_disk_ssd_01}"
 CHAOS_DISK_RESTART_STORAGE="${CHAOS_DISK_RESTART_STORAGE:-true}"
-# Тест 03. Без режима действует прежняя настройка CHAOS_DISK_RESTART_STORAGE.
+# disk-fail. Без режима действует прежняя настройка CHAOS_DISK_RESTART_STORAGE.
 CHAOS_DISK_RESTART_MODE="${CHAOS_DISK_RESTART_MODE:-}"
 # Клиент и сертификат находятся на узле воздействия у SSH-пользователя.
 CHAOS_YDB_BIN="${CHAOS_YDB_BIN:-ydb}"
@@ -121,7 +124,28 @@ CHAOS_YDB_PROFILE="${CHAOS_YDB_PROFILE:-}"
 CHAOS_YDB_ENDPOINT="${CHAOS_YDB_ENDPOINT:-}"
 CHAOS_YDB_DATABASE="${CHAOS_YDB_DATABASE:-}"
 CHAOS_YDB_CA_FILE="${CHAOS_YDB_CA_FILE:-}"
+
+# Дополнительные сценарии methodology-v2. Задаются только для нужных испытаний.
+# Все пути к проверочным и управляющим скриптам абсолютные, на удалённых узлах.
+# Контракты описаны в docs/<имя-сценария>.md.
+CHAOS_SMALL_DISK_HOOK=""         # builtin или путь к обработчику замены
+# builtin стирает формат YDB резервного раздела до замены, штатного перед возвратом.
+CHAOS_ORIGINAL_DISK_PARTUUID=""  # PARTUUID штатного раздела, не файловой системы
+CHAOS_SMALL_DISK_DEVICE=""       # диск с отдельным, заранее подготовленным разделом
+CHAOS_SMALL_DISK_PARTUUID=""     # PARTUUID резервного раздела, не файловой системы
+CHAOS_SMALL_DISK_LABEL="ydb_disk_new"
+CHAOS_DISK_VERIFY_HOOK=""        # необязательная проверка данных на меньшем диске
+CHAOS_DC_PARTITION_HOOK=""       # dc-partition: builtin для nft или путь к обработчику между DC_HOSTS и DC_ALT_HOSTS
+CHAOS_DC_THIRD_HOST=""           # контрольный узел третьего ЦОД для builtin
+CHAOS_DC_PROBE_PORT=19001        # открытый на всех трёх узлах порт из YDB_PORTS
+CHAOS_DC_WORKLOAD_HOOK=""        # необязательная проверка чтения и записи в каждом ЦОД
+CHAOS_STORAGE_ROLLING_HOSTS=()   # storage-rolling-restart: не менее двух узлов по порядку
+CHAOS_STORAGE_HEALTH_HOOK=""     # builtin или путь к проверке репликации
+CHAOS_STORAGE_RECOVERY_TIMEOUT=600 # ожидание репликации в секундах для builtin
+
 DEFAULT_YDBD_BIN="/opt/ydb/bin/ydbd"
+# Команда запуска процесса СУБД без systemd-юнита (proc-kill и dc-plus-node-kill); пусто — systemctl restart YDBD_STORAGE_SERVICE.
+# PROC_RESTART_CMD='cd /path/to/db && exec bin/server --port 1234'
 
 SSH_OPTS=(-o StrictHostKeyChecking=no -o LogLevel=ERROR -o BatchMode=yes)
 CHAOS_SSH_CONNECT_TIMEOUT="${CHAOS_SSH_CONNECT_TIMEOUT:-8}"

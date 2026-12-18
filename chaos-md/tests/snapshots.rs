@@ -1,611 +1,581 @@
-//! UI-снапшот-тесты. Запуск: `cargo test --test snapshots`.
-//!
-//! С `CHAOS_MD_SNAP_DUMP=1` каждый сценарий пишет «скриншот» в
-//! `target/snapshots/<name>.txt`. Удобно глазами посмотреть UI после правок:
-//!
-//!     CHAOS_MD_SNAP_DUMP=1 cargo test --test snapshots --no-fail-fast
-//!     ls target/snapshots
-//!
-//! Тесты используют `TestBackend`, никакого реального терминала не нужно.
-
+//! Проверяем реальные обработчики клавиш и ячейки экрана, без SSH.
 mod common;
-
-use std::path::PathBuf;
+use chaos_md::{app::*, catalog::Scope, input::KeyOutcome, queue::Kind, state};
+use common::*;
+use crossterm::event::KeyCode::*;
 use std::time::Instant;
 
-use chaos_md::app::{App, CheckDialog, RunnerStatus, SelectorGroup};
-use chaos_md::input::KeyOutcome;
-use chaos_md::queue::Step;
-use crossterm::event::KeyCode;
+fn run(a: &mut App) {
+    a.view_mut().selected[0] = true;
+    a.queue = a.view().queue().unwrap();
+    a.runner = RunnerStatus::Running {
+        step_idx: 0,
+        started_at: Instant::now(),
+        started_wall: chrono::Local::now(),
+    };
+}
 
-use common::*;
-
-fn dump(name: &str, snap: &str) {
-    if std::env::var("CHAOS_MD_SNAP_DUMP").is_err() {
-        return;
+#[test]
+fn layout_and_time() {
+    let mut a = fresh_app();
+    a.view_mut().selected[0] = true;
+    let s = snapshot_default(&a);
+    for text in [
+        "Chaos MD",
+        "Каталог",
+        "Параметры прогона",
+        "[*]",
+        "Нагрузка на процессор",
+        "Журнал",
+        "Очередь запуска",
+        "Длительность",
+        "00:40:00",
+        "Окончание",
+        "Пробный прогон",
+        "Справка",
+        "Настройки",
+    ] {
+        assert!(s.contains(text), "{text}: {s}")
     }
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("snapshots");
-    std::fs::create_dir_all(&dir).ok();
-    let _ = std::fs::write(dir.join(format!("{name}.txt")), snap);
+    for (w, h) in [(80, 23), (120, 45), (40, 12), (1, 1)] {
+        snapshot(&a, w, h);
+    }
+    assert!(snapshot(&a, 80, 23).contains("Пробный прогон"));
 }
-
-// ──────────────────────────────────────────────────────────────────────
-// Базовый Idle экран
-// ──────────────────────────────────────────────────────────────────────
-
 #[test]
-fn idle_screen_has_main_zones() {
-    let app = fresh_app();
-    let snap = snapshot_default(&app);
-    dump("01_idle", &snap);
-
-    assert!(contains(&snap, "Тесты"), "selector title");
-    assert!(contains(&snap, "Запуск"), "log title");
-    assert!(contains(&snap, "Timeline"), "timeline title");
-    assert!(contains(&snap, "Статус"), "status title");
-    assert!(contains(&snap, "ЗАПУСК"), "start button");
-    assert!(contains(&snap, "Chaos MD"), "menu bar");
-}
-
-#[test]
-fn idle_screen_shows_dry_run_banner() {
-    let mut app = fresh_app();
-    app.dry_run = true;
-    let snap = snapshot_default(&app);
-    assert!(contains(&snap, "DRY-RUN"), "banner shown when dry_run=true");
-}
-
-#[test]
-fn idle_no_banner_when_dry_run_off() {
-    let mut app = fresh_app();
-    app.dry_run = false;
-    let snap = snapshot_default(&app);
-    assert!(!contains(&snap, "DRY-RUN режим"), "no banner when dry_run=false");
-}
-
-#[test]
-fn idle_shows_all_twelve_tests() {
-    let app = fresh_app();
-    let snap = snapshot_default(&app);
-    // 12 тестов: id «01»..«12» должны присутствовать
-    for id in ["01", "02", "03", "04", "05", "06", "07", "08", "09", "10", "11", "12"] {
-        assert!(contains(&snap, id), "test id {id} should be visible");
+fn empty_log_is_blank_in_catalog_and_plan() {
+    let mut a = fresh_app();
+    for view in [0, 1] {
+        a.change_view(view);
+        let screen = snapshot(&a, 120, 39);
+        for row in screen.lines().skip(2).take(23) {
+            assert!(row.chars().skip(42).take(46).all(|c| c == ' '), "{row}");
+        }
     }
 }
 
-// ──────────────────────────────────────────────────────────────────────
-// Навигация в селекторе
-// ──────────────────────────────────────────────────────────────────────
-
 #[test]
-fn down_arrow_moves_selection() {
-    let mut app = fresh_app();
-    assert_eq!(app.selector_idx, 0);
-    press(&mut app, KeyCode::Down);
-    assert_eq!(app.selector_idx, 1);
+fn navigation_and_selection() {
+    let mut a = fresh_app();
+    press(&mut a, Enter);
+    assert!(a.view().selected[0]);
+    press_char(&mut a, ' ');
+    assert!(!a.view().selected[0]);
+    press_many(&mut a, &[Left, Left]);
+    assert_eq!(a.view().rows()[1], Row::Group("disk".into()));
+    press_many(&mut a, &[Right, Right]);
+    assert_eq!(a.view().index(), Some(0));
+    press(&mut a, End);
+    assert_eq!(a.current().unwrap().entry.id, "dc-plus-node-kill");
+    assert!(snapshot(&a, 90, 25).contains("Отказ ЦОД и узла"));
+    press_many(&mut a, &[Home, Up]);
+    assert_eq!(a.view().cursor, 0);
+    for f in [
+        Focus::Params,
+        Focus::Start,
+        Focus::Log,
+        Focus::Queue,
+        Focus::Timeline,
+        Focus::Tests,
+    ] {
+        press(&mut a, Tab);
+        assert_eq!(a.focus, f)
+    }
+    press(&mut a, BackTab);
+    assert_eq!(a.focus, Focus::Timeline);
+}
+#[test]
+fn arrows_follow_visible_rows_in_both_views() {
+    let mut a = fresh_app();
+    for index in [0, 1, 2] {
+        a.change_view(index);
+        press_many(&mut a, &[End, Down]);
+        assert_eq!(a.focus, Focus::Params);
+        press(&mut a, Left);
+        assert_eq!(a.param, 0);
+        press(&mut a, Down);
+        assert_eq!(a.param, 2);
+        press_many(&mut a, &[Up, Right, Right]);
+        assert_eq!(a.param, 1);
+        for row in 2..=6 {
+            press(&mut a, Down);
+            assert_eq!(a.param, row);
+        }
+        press(&mut a, Down);
+        assert_eq!(a.focus, Focus::Start);
+        press(&mut a, Down);
+        assert_eq!(a.focus, Focus::Start);
+        for row in (1..=6).rev() {
+            press(&mut a, Up);
+            assert_eq!(a.focus, Focus::Params);
+            assert_eq!(a.param, row);
+        }
+        press(&mut a, Up);
+        assert_eq!(a.focus, Focus::Tests);
+        assert_eq!(a.view().cursor + 1, a.view().rows().len());
+        assert_eq!(a.view().count(), 0);
+        assert!(a.dry_run);
+    }
+    run(&mut a);
+    press(&mut a, Down);
+    assert_eq!(a.focus, Focus::Start);
+    press(&mut a, Up);
+    assert_eq!(a.focus, Focus::Tests);
 }
 
 #[test]
-fn up_arrow_at_top_is_clamped() {
-    let mut app = fresh_app();
-    press(&mut app, KeyCode::Up);
-    assert_eq!(app.selector_idx, 0, "stays at top");
+fn clock_height_defaults_to_double_and_keeps_progress_visible() {
+    let mut a = fresh_app();
+    run(&mut a);
+    for (setting, rows) in [("", 5), ("1", 3), ("2", 5)] {
+        if !setting.is_empty() {
+            a.env_config
+                .insert("CHAOS_CLOCK_HEIGHT".into(), setting.into());
+        }
+        for (width, height, margin) in [(80, 23, 0), (120, 23, 0), (80, 28, 1), (120, 39, 1)] {
+            let s = snapshot(&a, width, height);
+            let clock: Vec<_> = s
+                .lines()
+                .skip(2)
+                .map(|line| line.rsplit('│').nth(1).unwrap())
+                .take_while(|line| !line.contains('─'))
+                .collect();
+            assert_eq!(clock.len(), rows + 2 * margin, "{s}");
+            if margin == 1 {
+                assert!(
+                    clock[0].trim().is_empty() && clock[rows + 1].trim().is_empty(),
+                    "{s}"
+                );
+            }
+            let clock = &clock[margin..margin + rows];
+            assert!(clock.iter().all(|line| line.contains(['█', '▀', '▄'])));
+            assert_eq!(
+                clock.iter().any(|line| line.contains(['▀', '▄'])),
+                rows == 3
+            );
+            assert!(s.contains("Всего  ░") && s.contains("Фаза   ░"), "{s}");
+            assert_eq!(s.matches("Осталось").count(), 2);
+        }
+    }
 }
 
 #[test]
-fn down_arrow_at_bottom_is_clamped() {
-    // В новой модели ↓ клампится в пределах группы TestList.
-    // Последний итем группы TestList — DryRun.
-    let mut app = fresh_app();
-    for _ in 0..200 { press(&mut app, KeyCode::Down); }
-    let expected = SelectorGroup::TestList.last_idx();
-    assert_eq!(app.selector_idx, expected);
+fn clock_shadow_and_field_margins_fit_the_panel() {
+    let mut a = fresh_app();
+    press_many(&mut a, &[Tab, Right]);
+    for (w, h) in [
+        (80, 23),
+        (99, 32),
+        (100, 23),
+        (110, 38),
+        (120, 39),
+        (160, 50),
+    ] {
+        let text = snapshot(&a, w, h);
+        assert!(text.contains("▀") && !text.contains("≈"));
+        assert!(text.contains("❯[*] ЦОД"));
+        let left: Vec<_> = text
+            .lines()
+            .filter_map(|row| row.strip_prefix('║')?.split_once('║').map(|(s, _)| s))
+            .collect();
+        assert_eq!(
+            left.iter().filter(|s| s.ends_with(" с ")).count(),
+            4,
+            "{text}"
+        );
+        let button = left.iter().position(|s| s.contains("[S]")).unwrap();
+        assert!(left[button].starts_with("▐") && left[button].ends_with("▌▖"));
+        assert_eq!(button + 2, left.len());
+        assert!(left[button + 1].starts_with(" ▝▀") && left[button + 1].ends_with("▀▘"));
+        let mut bottom = text.lines().rev();
+        assert!(bottom.next().unwrap().contains("Справка"));
+        assert!(bottom.next().unwrap().starts_with("╚═"));
+        assert!(bottom.next().unwrap().starts_with("║ ▝▀"));
+        assert!(bottom.next().unwrap().contains("[S]"));
+        assert!(text.lines().skip(2).take(4).any(|s| s.contains("█")));
+    }
 }
 
 #[test]
-fn down_arrow_does_not_jump_groups() {
-    // Регрессия: ↓ из TestList не должна перепрыгивать в TimeFields.
-    let mut app = fresh_app();
-    for _ in 0..200 { press(&mut app, KeyCode::Down); }
-    assert_eq!(app.selector_group, SelectorGroup::TestList);
-}
-
-#[test]
-fn space_toggles_selected_test() {
-    let mut app = fresh_app();
-    assert!(!app.selected[0]);
-    press_char(&mut app, ' ');
-    assert!(app.selected[0]);
-    press_char(&mut app, ' ');
-    assert!(!app.selected[0]);
-}
-
-#[test]
-fn enter_toggles_selected_test_same_as_space() {
-    let mut app = fresh_app();
-    press(&mut app, KeyCode::Enter);
-    assert!(app.selected[0]);
-}
-
-#[test]
-fn digits_grow_time_test() {
-    let mut app = fresh_app();
-    app.enter_selector_group(SelectorGroup::TimeFields);
-    app.time_test_s = 0;
-    press_char(&mut app, '6');
-    // Первая цифра по pristine-логике заменила старое значение 0 на 6
-    assert_eq!(app.time_test_s, 6);
-    press_char(&mut app, '0');
-    assert_eq!(app.time_test_s, 60);
-    press(&mut app, KeyCode::Backspace);
-    assert_eq!(app.time_test_s, 6);
-}
-
-#[test]
-fn time_field_renders_pristine_highlight() {
-    let mut app = fresh_app();
-    app.enter_selector_group(SelectorGroup::TimeFields);
-    let snap = snapshot_default(&app);
-    dump("15_time_pristine", &snap);
-    assert!(contains(&snap, "Время:"));
-}
-
-#[test]
-fn start_button_focus_highlight_idle() {
-    let mut app = fresh_app();
-    app.enter_selector_group(SelectorGroup::StartButton);
-    let snap = snapshot_default(&app);
-    dump("16_start_focused_idle", &snap);
-    assert!(contains(&snap, "ЗАПУСК"));
-}
-
-#[test]
-fn pristine_first_digit_replaces() {
-    let mut app = fresh_app();
-    app.enter_selector_group(SelectorGroup::TimeFields);
-    app.time_test_s = 1200;
-    // pristine=true сразу после входа в группу
-    assert!(app.time_field_pristine);
-    press_char(&mut app, '8');
-    assert_eq!(app.time_test_s, 8, "first digit must replace old value");
-    assert!(!app.time_field_pristine);
-    press_char(&mut app, '5');
-    assert_eq!(app.time_test_s, 85, "second digit must append");
-}
-
-#[test]
-fn moving_between_fields_resets_pristine() {
-    let mut app = fresh_app();
-    app.enter_selector_group(SelectorGroup::TimeFields);
-    app.time_test_s = 0;
-    press_char(&mut app, '5');
-    assert!(!app.time_field_pristine);
-    press(&mut app, KeyCode::Down); // → TimeWait
-    assert!(app.time_field_pristine, "moving to next field resets pristine");
-}
-
-#[test]
-fn enter_on_time_test_moves_to_time_wait() {
-    let mut app = fresh_app();
-    app.enter_selector_group(SelectorGroup::TimeFields);
-    let time_wait_idx = chaos_md::app::SelectorItem::all()
-        .iter()
-        .position(|i| matches!(i, chaos_md::app::SelectorItem::TimeWait))
+fn phase_strip_separates_runs_and_progress_includes_pauses() {
+    let mut a = fresh_app();
+    a.change_view(1);
+    a.view_mut().plan.defaults.pause_between_phases = 600;
+    run(&mut a);
+    let RunnerStatus::Running { started_at, .. } = &mut a.runner else {
+        unreachable!()
+    };
+    *started_at -= std::time::Duration::from_secs(300);
+    let s = snapshot_default(&a);
+    assert!(s
+        .lines()
+        .any(|row| row.contains("Всего  █") && row.contains("16%")));
+    assert!(s
+        .lines()
+        .any(|row| row.contains("Фаза   █") && row.contains("50%")));
+    // Две фазы, а не пять сегментов с двумя снятиями и паузой.
+    let strip = s
+        .lines()
+        .skip_while(|line| !line.contains("Очередь запуска"))
+        .nth(1)
         .unwrap();
-    press(&mut app, KeyCode::Enter);
-    assert_eq!(app.selector_idx, time_wait_idx);
-    assert!(app.time_field_pristine);
+    let phases = strip.split('│').nth(1).unwrap();
+    assert_eq!(phases.split_whitespace().collect::<Vec<_>>(), ["01", "01"]);
 }
 
 #[test]
-fn enter_on_time_wait_moves_to_start_button() {
-    let mut app = fresh_app();
-    app.enter_selector_group(SelectorGroup::TimeFields);
-    app.selector_move(1); // на TimeWait
-    press(&mut app, KeyCode::Enter);
-    assert_eq!(app.selector_group, SelectorGroup::StartButton);
-}
-
-#[test]
-fn time_test_does_not_grow_beyond_limit() {
-    let mut app = fresh_app();
-    app.enter_selector_group(SelectorGroup::TimeFields);
-    app.time_test_s = 100_000;
-    app.time_field_pristine = false; // имитируем уже идущее редактирование
-    press_char(&mut app, '9');
-    assert_eq!(app.time_test_s, 100_000, "should reject overflow when appending");
-}
-
-// ──────────────────────────────────────────────────────────────────────
-// Tab — фокус-переключение
-// ──────────────────────────────────────────────────────────────────────
-
-#[test]
-fn tab_cycles_through_selector_subgroups() {
-    // Tab внутри Selector: TestList → TimeFields → StartButton → Log
-    let mut app = fresh_app();
-    assert_eq!(app.selector_group, SelectorGroup::TestList);
-
-    press(&mut app, KeyCode::Tab);
-    assert_eq!(app.focus, chaos_md::app::Focus::Selector);
-    assert_eq!(app.selector_group, SelectorGroup::TimeFields);
-
-    press(&mut app, KeyCode::Tab);
-    assert_eq!(app.focus, chaos_md::app::Focus::Selector);
-    assert_eq!(app.selector_group, SelectorGroup::StartButton);
-
-    press(&mut app, KeyCode::Tab);
-    assert_eq!(app.focus, chaos_md::app::Focus::Log);
-}
-
-#[test]
-fn tab_full_cycle_returns_to_test_list() {
-    let mut app = fresh_app();
-    for _ in 0..5 {
-        press(&mut app, KeyCode::Tab);
-    }
-    assert_eq!(app.focus, chaos_md::app::Focus::Selector);
-    assert_eq!(app.selector_group, SelectorGroup::TestList);
-    assert_eq!(app.selector_idx, 0);
-}
-
-#[test]
-fn tab_into_time_fields_sets_pristine() {
-    let mut app = fresh_app();
-    app.time_field_pristine = false;
-    press(&mut app, KeyCode::Tab);
-    assert_eq!(app.selector_group, SelectorGroup::TimeFields);
-    assert!(app.time_field_pristine, "Tab into TimeFields resets pristine");
-}
-
-// ──────────────────────────────────────────────────────────────────────
-// Кнопка Start / Stop
-// ──────────────────────────────────────────────────────────────────────
-
-fn put_cursor_on_start(app: &mut App) {
-    app.enter_selector_group(SelectorGroup::StartButton);
-}
-
-#[test]
-fn space_on_start_idle_requests_start() {
-    let mut app = fresh_app();
-    app.selected[0] = true;
-    put_cursor_on_start(&mut app);
-    let outcome = press_char(&mut app, ' ');
-    assert_eq!(outcome, KeyOutcome::StartQueue);
-}
-
-#[test]
-fn enter_on_start_idle_requests_start() {
-    let mut app = fresh_app();
-    app.selected[0] = true;
-    put_cursor_on_start(&mut app);
-    let outcome = press(&mut app, KeyCode::Enter);
-    assert_eq!(outcome, KeyOutcome::StartQueue);
-}
-
-#[test]
-fn space_on_start_running_opens_confirm() {
-    let mut app = fresh_app();
-    app.runner = RunnerStatus::Running {
-        step_idx: 0,
-        started_at: Instant::now(),
-        started_wall: chrono::Local::now(),
+fn full_catalog_uses_one_letter_per_narrow_segment() {
+    let mut a = fresh_app();
+    a.view_mut().plan.defaults.scope.push(Scope::DcAlt);
+    a.view_mut().select_enabled();
+    let queue = a.view().queue().unwrap();
+    let count = queue.iter().filter(|s| s.kind == Kind::Run).count();
+    let labels = |width| {
+        let screen = snapshot(&a, width, 39);
+        let row = screen
+            .lines()
+            .skip_while(|line| !line.contains("Очередь запуска"))
+            .nth(1)
+            .unwrap();
+        row.split('│')
+            .nth(1)
+            .unwrap()
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
     };
-    put_cursor_on_start(&mut app);
-    let outcome = press_char(&mut app, ' ');
-    assert_eq!(outcome, KeyOutcome::Nothing);
-    assert!(app.stop_confirm_pending, "should open confirm dialog");
+    // Панели и отступы занимают 76 колонок, разделители ещё count - 1.
+    let threshold = (76 + 5 * count - 1) as u16;
+    let compact = labels(threshold - 1);
+    assert_eq!(compact.len(), count);
+    assert!(compact.iter().all(|label| label.chars().count() == 1));
+    assert_eq!(&compact[..3], ["У", "Ц", "В"]);
+    assert_eq!(compact.last().unwrap(), "К");
+    assert_eq!(&labels(threshold)[..2], ["Узел", "ЦОД"]);
+    assert_eq!(labels(135).len(), count);
 }
 
 #[test]
-fn enter_on_start_running_does_not_restart() {
-    // Регрессионный тест: раньше Enter на кнопке во время запуска
-    // безусловно возвращал StartQueue, что приводило к перезапуску очереди
-    // поверх работающей.
-    let mut app = fresh_app();
-    app.runner = RunnerStatus::Running {
-        step_idx: 0,
-        started_at: Instant::now(),
-        started_wall: chrono::Local::now(),
-    };
-    put_cursor_on_start(&mut app);
-    let outcome = press(&mut app, KeyCode::Enter);
-    assert_eq!(outcome, KeyOutcome::Nothing, "must not start while running");
-    assert!(app.stop_confirm_pending, "should open confirm dialog");
+fn plans_keep_separate_marks_and_restore_by_slug() {
+    let mut a = fresh_app();
+    press_char(&mut a, ' ');
+    press_char(&mut a, 'p');
+    assert!(snapshot_default(&a).contains("methodology-v1.yaml"));
+    press_many(&mut a, &[Down, Enter]);
+    assert_eq!(a.view().plan.tests.len(), 15);
+    assert_eq!(a.view().plan.tests[12].entry.id, "net-drop");
+    press_many(&mut a, &[Down, Enter]);
+    press_char(&mut a, 'v');
+    assert!(a.view().selected[0]);
+    assert!(!a.view().selected[1]);
+    press_char(&mut a, 'v');
+    assert!(a.view().selected[1]);
+    assert!(!a.view().selected[0]);
+    state::save(&a).unwrap();
+    let mut b = App::new(a.repo_root.clone(), None).unwrap();
+    state::load(&mut b, false).unwrap();
+    assert_eq!(a.active, b.active);
+    assert_eq!(a.view().selected, b.view().selected)
+}
+#[test]
+fn isolated_node_mark_does_not_select_a_whole_dc_after_reload() {
+    let mut a = fresh_app();
+    let i = a
+        .view()
+        .plan
+        .tests
+        .iter()
+        .position(|t| t.entry.id == "net-drop")
+        .unwrap();
+    a.view_mut().selected[i] = true;
+    a.view_mut().plan.tests[i].settings.scope = Some(vec![Scope::Node]);
+    state::save(&a).unwrap();
+    let mut b = App::new(a.repo_root.clone(), None).unwrap();
+    state::load(&mut b, false).unwrap();
+    assert!(!b.view().selected[i]);
 }
 
 #[test]
-fn stop_confirm_y_sets_stop_requested() {
-    let mut app = fresh_app();
-    app.runner = RunnerStatus::Running {
-        step_idx: 0,
-        started_at: Instant::now(),
-        started_wall: chrono::Local::now(),
-    };
-    app.stop_confirm_pending = true;
-    press_char(&mut app, 'y');
-    assert!(!app.stop_confirm_pending);
-    assert!(app.stop_requested);
+fn fields_commit_or_cancel() {
+    let mut a = fresh_app();
+    press_many(&mut a, &[Tab, Enter]);
+    assert_eq!(a.view().plan.defaults.scope, vec![Scope::Dc]);
+    press_many(
+        &mut a,
+        &[
+            Enter,
+            Down,
+            Char('7'),
+            Char('0'),
+            Left,
+            Char('1'),
+            Char('i'),
+        ],
+    );
+    assert_eq!(a.dialog, Some(Dialog::Settings));
+    press_many(&mut a, &[Esc, Enter]);
+    assert_eq!(a.view().plan.defaults.node, 710);
+    press_many(&mut a, &[Char('0'), Enter]);
+    assert!(a.edit.is_some());
+    assert!(!a.message.is_empty());
+    press(&mut a, Esc);
+    assert_eq!(a.view().plan.defaults.node, 710);
+    press_many(
+        &mut a,
+        &[
+            Char('1'),
+            Char('2'),
+            Backspace,
+            Char('3'),
+            Tab,
+            Char('4'),
+            Enter,
+        ],
+    );
+    assert_eq!(a.view().plan.defaults.node, 13);
+    assert_eq!(a.view().plan.defaults.dc, 4);
+    press_many(&mut a, &[End, Char(' ')]);
+    assert!(!a.dry_run);
 }
-
 #[test]
-fn stop_confirm_n_cancels() {
-    let mut app = fresh_app();
-    app.runner = RunnerStatus::Running {
-        step_idx: 0,
-        started_at: Instant::now(),
-        started_wall: chrono::Local::now(),
-    };
-    app.stop_confirm_pending = true;
-    press_char(&mut app, 'n');
-    assert!(!app.stop_confirm_pending);
-    assert!(!app.stop_requested);
+fn test_editor_and_validation() {
+    let mut a = fresh_app();
+    press_many(&mut a, &[Char('e'), Down, Char('3'), Enter, End, Enter]);
+    assert_eq!(a.dialog, None);
+    assert_eq!(a.current().unwrap().settings.node, Some(3));
+    press_many(&mut a, &[Char('e'), End, Up, Char('0'), Enter]);
+    assert!(a.message.contains("cpu_percent"));
+    press_many(&mut a, &[Esc, Char('8'), Char('0'), Enter, End, Enter]);
+    assert_eq!(a.current().unwrap().params["cpu_percent"], "80");
+    press_many(&mut a, &[Char('e'), Char('r'), Esc]);
+    assert_eq!(a.current().unwrap().params["cpu_percent"], "80");
 }
-
 #[test]
-fn stop_confirm_esc_cancels() {
-    let mut app = fresh_app();
-    app.runner = RunnerStatus::Running {
-        step_idx: 0,
-        started_at: Instant::now(),
-        started_wall: chrono::Local::now(),
-    };
-    app.stop_confirm_pending = true;
-    press(&mut app, KeyCode::Esc);
-    assert!(!app.stop_confirm_pending);
-    assert!(!app.stop_requested);
-}
-
-#[test]
-fn stop_confirm_dialog_visible_on_screen() {
-    let mut app = fresh_app();
-    app.runner = RunnerStatus::Running {
-        step_idx: 0,
-        started_at: Instant::now(),
-        started_wall: chrono::Local::now(),
-    };
-    app.stop_confirm_pending = true;
-    let snap = snapshot_default(&app);
-    dump("06_stop_confirm", &snap);
-    assert!(contains(&snap, "y") || contains(&snap, "Y"), "confirm hint should mention y");
-    // Должно где-то упомянуть «остановить»
-    let s = snap.to_lowercase();
-    assert!(s.contains("остан"), "dialog should say «остановить» / «остановка»");
-}
-
-// ──────────────────────────────────────────────────────────────────────
-// Кнопка Stop — цвет/подсветка при фокусе
-// ──────────────────────────────────────────────────────────────────────
-
-#[test]
-fn stop_button_label_visible_when_running() {
-    let mut app = fresh_app();
-    app.runner = RunnerStatus::Running {
-        step_idx: 0,
-        started_at: Instant::now(),
-        started_wall: chrono::Local::now(),
-    };
-    app.queue = vec![Step::Run {
-        test_idx: 0,
-        scope: chaos_md::catalog::Scope::Node,
-    }];
-    put_cursor_on_start(&mut app);
-    let snap = snapshot_default(&app);
-    dump("07_stop_button_focused", &snap);
-    assert!(contains(&snap, "СТОП"), "Stop label visible");
-}
-
-// ──────────────────────────────────────────────────────────────────────
-// Quit
-// ──────────────────────────────────────────────────────────────────────
-
-#[test]
-fn q_in_idle_quits_immediately() {
-    let mut app = fresh_app();
-    press_char(&mut app, 'q');
-    assert!(app.should_quit);
-}
-
-#[test]
-fn q_while_running_asks_confirm() {
-    let mut app = fresh_app();
-    app.runner = RunnerStatus::Running {
-        step_idx: 0,
-        started_at: Instant::now(),
-        started_wall: chrono::Local::now(),
-    };
-    press_char(&mut app, 'q');
-    assert!(!app.should_quit);
-    assert!(app.quit_pending);
-}
-
-#[test]
-fn quit_pending_visible_on_screen() {
-    let mut app = fresh_app();
-    app.runner = RunnerStatus::Running {
-        step_idx: 0,
-        started_at: Instant::now(),
-        started_wall: chrono::Local::now(),
-    };
-    app.queue = vec![Step::Run {
-        test_idx: 0,
-        scope: chaos_md::catalog::Scope::Node,
-    }];
-    app.quit_pending = true;
-    let snap = snapshot_default(&app);
-    dump("09_quit_pending", &snap);
-    let s = snap.to_lowercase();
-    assert!(s.contains("выйти") || s.contains("выход"), "quit hint must be visible");
-}
-
-#[test]
-fn quit_pending_y_confirms() {
-    let mut app = fresh_app();
-    app.runner = RunnerStatus::Running {
-        step_idx: 0,
-        started_at: Instant::now(),
-        started_wall: chrono::Local::now(),
-    };
-    app.quit_pending = true;
-    press_char(&mut app, 'y');
-    assert!(app.should_quit);
-}
-
-#[test]
-fn quit_pending_any_other_cancels() {
-    let mut app = fresh_app();
-    app.runner = RunnerStatus::Running {
-        step_idx: 0,
-        started_at: Instant::now(),
-        started_wall: chrono::Local::now(),
-    };
-    app.quit_pending = true;
-    press_char(&mut app, 'n');
-    assert!(!app.should_quit);
-    assert!(!app.quit_pending);
-}
-
-// ──────────────────────────────────────────────────────────────────────
-// Диалоги
-// ──────────────────────────────────────────────────────────────────────
-
-#[test]
-fn i_opens_config_dialog() {
-    let mut app = fresh_app();
-    press_char(&mut app, 'i');
-    assert!(app.config_dialog_open);
-}
-
-#[test]
-fn i_closes_config_dialog_when_open() {
-    let mut app = fresh_app();
-    app.config_dialog_open = true;
-    press_char(&mut app, 'i');
-    assert!(!app.config_dialog_open);
-}
-
-#[test]
-fn esc_closes_config_dialog() {
-    let mut app = fresh_app();
-    app.config_dialog_open = true;
-    press(&mut app, KeyCode::Esc);
-    assert!(!app.config_dialog_open);
-}
-
-#[test]
-fn c_on_test_sets_pending_check() {
-    let mut app = fresh_app();
-    press_char(&mut app, 'c');
-    assert_eq!(app.pending_check, Some(0));
-}
-
-#[test]
-fn c_in_check_dialog_closes_it() {
-    let mut app = fresh_app();
-    app.check_dialog = Some(CheckDialog {
-        title: "test".to_string(),
-        lines: vec!["one".into(), "two".into()],
+fn help_card_and_safe_settings() {
+    let mut a = fresh_app();
+    a.env_config
+        .insert("GRAFANA_TOKEN".into(), "hidden-value".into());
+    a.env_config
+        .insert("CLUSTER_HOSTS".into(), "node1 node2".into());
+    assert!(a.stand().starts_with("node1"));
+    a.env_config.insert("STAND_NAME".into(), "Lab".into());
+    assert!(a.stand().starts_with("Lab"));
+    press_char(&mut a, 'h');
+    let s = snapshot_default(&a);
+    assert!(s.contains("Горячие клавиши"));
+    assert!(!s.contains("F1"));
+    press_char(&mut a, 't');
+    let s = snapshot_default(&a);
+    assert!(s.contains("Назначение"));
+    assert!(!s.contains("Технические подробности"));
+    press_char(&mut a, 'i');
+    let s = snapshot_default(&a);
+    assert!(!s.contains("hidden-value"));
+    assert!(s.contains("Настройки"));
+    press(&mut a, Esc);
+    press_char(&mut a, 'c');
+    assert!(a.pending_check.is_none());
+    a.dry_run = false;
+    press_char(&mut a, 'c');
+    assert_eq!(a.pending_check, Some(0));
+    a.check_dialog = Some(CheckDialog {
+        title: "Check".into(),
+        lines: vec![],
         scroll: 0,
         loading: false,
     });
-    press_char(&mut app, 'c');
-    assert!(app.check_dialog.is_none());
+    press_char(&mut a, 'c');
+    assert!(a.check_dialog.is_none());
 }
-
-// ──────────────────────────────────────────────────────────────────────
-// Чекбоксы фаз и dry-run
-// ──────────────────────────────────────────────────────────────────────
-
 #[test]
-fn space_toggles_phase_node() {
-    let mut app = fresh_app();
-    let items = chaos_md::app::SelectorItem::all();
-    let idx = items.iter().position(|i| matches!(i, chaos_md::app::SelectorItem::PhaseNode)).unwrap();
-    app.selector_idx = idx;
-    app.phases.node = true;
-    press_char(&mut app, ' ');
-    assert!(!app.phases.node);
+fn confirmation_defaults_to_cancel_and_requires_selection() {
+    let mut a = fresh_app();
+    press_char(&mut a, 's');
+    assert!(a.dialog.is_none());
+    press_many(&mut a, &[Enter, Tab, Tab, Enter]);
+    assert_eq!(a.dialog, Some(Dialog::Start));
+    assert_eq!(press(&mut a, Enter), KeyOutcome::Nothing);
+    press_many(&mut a, &[Char(' '), Right]);
+    assert_eq!(press(&mut a, Enter), KeyOutcome::StartQueue);
+    assert!(!a.queue.is_empty());
 }
-
 #[test]
-fn space_toggles_dry_run() {
-    let mut app = fresh_app();
-    let items = chaos_md::app::SelectorItem::all();
-    let idx = items.iter().position(|i| matches!(i, chaos_md::app::SelectorItem::DryRun)).unwrap();
-    app.selector_idx = idx;
-    let prev = app.dry_run;
-    press_char(&mut app, ' ');
-    assert_eq!(app.dry_run, !prev);
+fn running_locks_changes_and_stop_requires_confirmation() {
+    let mut a = fresh_app();
+    run(&mut a);
+    let s = snapshot_default(&a);
+    assert!(s.contains("Остановить") && s.contains("Осталось") && s.contains("1/4"));
+    assert!(s.contains("Всего  ░") && s.contains("Фаза   ░"));
+    let flags = a.view().selected.clone();
+    press_many(&mut a, &[Char(' '), Char('v'), Char('p'), Char('e')]);
+    assert_eq!(a.active, 0);
+    assert_eq!(a.view().selected, flags);
+    assert_eq!(a.dialog, None);
+    press_char(&mut a, 's');
+    assert_eq!(a.dialog, Some(Dialog::Stop));
+    press(&mut a, Esc);
+    assert!(!a.stop_requested);
+    press_many(&mut a, &[Char('q'), Enter]);
+    assert!(!a.should_quit);
+    press_many(&mut a, &[Char('s'), Right, Enter]);
+    assert!(a.stop_requested);
+    assert!(!a.should_quit);
 }
-
-// ──────────────────────────────────────────────────────────────────────
-// Очистка / перерисовка
-// ──────────────────────────────────────────────────────────────────────
-
 #[test]
-fn shift_k_clears_logs() {
-    use ratatui::text::Line;
-    let mut app = fresh_app();
-    app.log_lines.push_back(Line::raw("hello"));
-    app.timeline_lines.push_back(Line::raw("ev"));
-    press_shift_char(&mut app, 'K');
-    assert!(app.log_lines.is_empty());
-    assert!(app.timeline_lines.is_empty());
+fn pause_has_no_running_test() {
+    let mut a = fresh_app();
+    a.view_mut().plan.defaults.pause_between_phases = 60;
+    run(&mut a);
+    assert_eq!(a.queue[2].kind, Kind::Pause);
+    if let RunnerStatus::Running { step_idx, .. } = &mut a.runner {
+        *step_idx = 2
+    }
+    let s = snapshot_default(&a);
+    assert!(s.contains("Пауза"));
+    assert!(!s.contains("▶[*]"));
+    assert!(s.contains("Пауза  ░") && s.contains("Всего  █"));
 }
-
-#[test]
-fn shift_r_triggers_force_redraw() {
-    let mut app = fresh_app();
-    press_shift_char(&mut app, 'R');
-    assert!(app.force_redraw);
-}
-
-// ──────────────────────────────────────────────────────────────────────
-// Запущенное состояние — статус и подсветка
-// ──────────────────────────────────────────────────────────────────────
-
-#[test]
-fn running_step_status_shows_position() {
-    let mut app = fresh_app();
-    app.selected[0] = true;
-    app.queue = vec![
-        Step::Run { test_idx: 0, scope: chaos_md::catalog::Scope::Node },
-        Step::Run { test_idx: 0, scope: chaos_md::catalog::Scope::Dc },
-    ];
-    app.runner = RunnerStatus::Running {
-        step_idx: 0,
-        started_at: Instant::now(),
-        started_wall: chrono::Local::now(),
+fn scrollbar_column(screen: &str) -> String {
+    let Some((top, col)) = screen
+        .lines()
+        .enumerate()
+        .find_map(|(i, line)| line.chars().position(|c| c == '^').map(|col| (i, col)))
+    else {
+        return String::new();
     };
-    let snap = snapshot_default(&app);
-    dump("12_running", &snap);
-    assert!(contains(&snap, "[1/2]"), "status counter visible");
-    assert!(contains(&snap, "cpu load"), "current test name visible");
+    screen
+        .lines()
+        .skip(top)
+        .map(|row| row.chars().nth(col).unwrap())
+        .take_while(|c| matches!(c, '^' | '█' | '▀' | '▄' | '▊' | 'v'))
+        .collect()
 }
 
 #[test]
-fn pause_step_does_not_paint_previous_test_as_running() {
-    // Регрессия: раньше во время Pause-шага в селекторе подсвечивался
-    // предыдущий тест как «▶» — это вводило в заблуждение.
-    let mut app = fresh_app();
-    app.selected[0] = true;
-    app.selected[1] = true;
-    app.queue = vec![
-        Step::Run { test_idx: 0, scope: chaos_md::catalog::Scope::Node },
-        Step::Pause { seconds: 60, after_test_idx: Some(0) },
-        Step::Run { test_idx: 1, scope: chaos_md::catalog::Scope::Node },
-    ];
-    app.runner = RunnerStatus::Running {
-        step_idx: 1,
-        started_at: Instant::now(),
-        started_wall: chrono::Local::now(),
-    };
-    let snap = snapshot_default(&app);
-    dump("13_pause", &snap);
-    // ▶ — символ «running». Во время Pause его не должно быть НИ У ОДНОГО теста.
-    assert!(!contains(&snap, "▶"), "no running mark during pause");
-    // А подсказка о паузе должна где-то быть.
-    let s = snap.to_lowercase();
-    assert!(s.contains("пауз"), "status shows pause");
+fn list_scrollbar_tracks_visible_rows_and_disappears_when_folded() {
+    let mut a = fresh_app();
+    let top = scrollbar_column(&snapshot(&a, 120, 28));
+    assert!(top.starts_with("^█") && top.ends_with("▊v"), "{top}");
+    press(&mut a, End);
+    let bottom = scrollbar_column(&snapshot(&a, 120, 28));
+    assert!(
+        bottom.starts_with("^▊") && bottom.ends_with("█v"),
+        "{bottom}"
+    );
+    assert!(!snapshot(&a, 120, 39).contains('^'));
+    press_many(&mut a, &[Home, Left, Down, Left, Down, Left]);
+    assert!(!snapshot(&a, 120, 28).contains('^'));
+    press(&mut a, Right);
+    assert!(snapshot(&a, 120, 28).contains('^'));
+    a.change_view(2);
+    assert!(snapshot(&a, 120, 28).contains('^'));
+    assert!(!snapshot(&a, 120, 30).contains('^'));
+}
+
+#[test]
+fn dialog_scrollbar_tracks_wrapped_text_and_resize() {
+    let mut a = fresh_app();
+    a.change_view(2);
+    press_many(&mut a, &[End, Char('t')]);
+    let top = scrollbar_column(&snapshot(&a, 120, 28));
+    assert!(top.starts_with("^█") && top.ends_with("▊v"), "{top}");
+    press(&mut a, End);
+    let screen = snapshot(&a, 120, 28);
+    let bottom = scrollbar_column(&screen);
+    assert!(
+        bottom.starts_with("^▊") && bottom.ends_with("█v"),
+        "{bottom}"
+    );
+    assert!(screen.contains("Наблюдение на узел"));
+    snapshot(&a, 120, 32);
+    let max = a.viewport.dialog_max.get();
+    press(&mut a, Up);
+    assert_eq!(a.scroll, max - 1);
+    assert!(!snapshot(&a, 120, 60).contains('^'));
+    press_char(&mut a, 'i');
+    assert!(!snapshot(&a, 120, 32).contains('^'));
+}
+
+#[test]
+fn log_scrolls_by_wrapped_rows_and_keeps_the_live_line() {
+    let mut a = fresh_app();
+    a.focus = Focus::Log;
+    a.log_lines
+        .push_back(format!("BEGIN {} FINISH", "test ".repeat(440)).into());
+    a.log_current = Some("live".into());
+    let bottom = snapshot(&a, 120, 39);
+    assert!(bottom.contains("live") && !bottom.contains("BEGIN"));
+    let bar = scrollbar_column(&bottom);
+    assert!(bar.starts_with("^▊") && bar.ends_with("█v"), "{bar}");
+    press(&mut a, Home);
+    let top = snapshot(&a, 120, 39);
+    assert!(top.contains("BEGIN") && !top.contains("live"));
+    assert!(scrollbar_column(&top).starts_with("^█"));
+    press(&mut a, Down);
+    let next = snapshot(&a, 120, 39);
+    assert!(!next.contains("BEGIN"));
+    assert!(scrollbar_column(&next).contains(['▄', '▀']));
+    press(&mut a, End);
+    assert!(snapshot(&a, 120, 39).contains("live"));
+    assert!(!snapshot(&a, 210, 49).contains('^'));
+    press_char(&mut a, 'l');
+    assert!(!snapshot(&a, 120, 39).contains('^'));
+    for i in 0..50 {
+        a.timeline_lines.push_back(format!("event-{i}").into());
+    }
+    assert!(snapshot(&a, 120, 39).contains('^'));
+    press(&mut a, Home);
+    assert!(snapshot(&a, 120, 39).contains("event-0"));
+}
+
+#[test]
+fn queue_scrollbar_tracks_steps_below_the_phase_strip() {
+    let mut a = fresh_app();
+    a.focus = Focus::Queue;
+    a.view_mut().selected[0] = true;
+    assert!(!snapshot(&a, 120, 39).contains('^'));
+    a.view_mut().select_enabled();
+    let top = scrollbar_column(&snapshot(&a, 120, 39));
+    assert!(top.starts_with("^█") && top.ends_with("▊v"), "{top}");
+    press(&mut a, End);
+    let bottom = scrollbar_column(&snapshot(&a, 120, 39));
+    assert!(
+        bottom.starts_with("^▊") && bottom.ends_with("█v"),
+        "{bottom}"
+    );
+    a.view_mut().selected.fill(false);
+    assert!(!snapshot(&a, 120, 39).contains('^'));
+}
+
+#[test]
+fn scrolling_up_after_end_moves_immediately() {
+    let mut a = fresh_app();
+    press_char(&mut a, 't');
+    let top = snapshot(&a, 80, 23);
+    press(&mut a, End);
+    let bottom = snapshot(&a, 80, 23);
+    assert_ne!(top, bottom);
+    press(&mut a, Up);
+    assert_ne!(bottom, snapshot(&a, 80, 23));
+    press(&mut a, Esc);
+    a.view_mut().select_enabled();
+    a.focus = Focus::Queue;
+    snapshot(&a, 80, 23);
+    press(&mut a, End);
+    let end = snapshot(&a, 80, 23);
+    press(&mut a, Up);
+    assert_ne!(end, snapshot(&a, 80, 23));
+}
+
+#[test]
+fn clear_redraw_and_quit() {
+    let mut a = fresh_app();
+    a.log_lines.push_back("a".into());
+    a.timeline_lines.push_back("b".into());
+    press_shift_char(&mut a, 'K');
+    assert!(a.log_lines.is_empty() && a.timeline_lines.is_empty());
+    press_shift_char(&mut a, 'R');
+    assert!(a.force_redraw);
+    press_char(&mut a, 'q');
+    assert!(a.should_quit);
 }

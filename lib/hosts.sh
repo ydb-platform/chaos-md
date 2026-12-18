@@ -58,10 +58,30 @@ chaos_resolve_teardown_targets() {
     if [[ ${#TARGET_HOSTS[@]} -eq 0 ]]; then
         echo "chaos_resolve_teardown_targets: для -D без -1/-4/-A список хостов пуст." >&2
         echo "  Задайте CLUSTER_HOSTS (и при необходимости SINGLE_HOST/DC_HOSTS) в env.sh," >&2
-        echo "  или вызывайте явный scope: ./NN-test.sh -1 -D / -4 -D / -A -D." >&2
+        echo "  или укажите область при снятии: -1 -D / -4 -D / -A -D." >&2
         return 1
     fi
     return 0
+}
+
+# Весь основной ДЦ (DC_HOSTS) плюс один узел другого ДЦ: аргумент или первый из
+# DC_ALT_HOSTS. --hosts имеет приоритет и задаёт группу целиком.
+chaos_resolve_dc_plus_node() {
+    local extra="${1:-}" h
+    TARGET_HOSTS=()
+    if [[ -n "${EXPLICIT_HOSTS[*]:-}" ]]; then
+        TARGET_HOSTS=("${EXPLICIT_HOSTS[@]}")
+        SCOPE_LABEL="explicit"
+        return 0
+    fi
+    [[ ${#DC_HOSTS[@]} -gt 0 ]] || { echo 'DC_HOSTS пуст: задайте основной ДЦ в env.sh' >&2; return 1; }
+    [[ -n "${extra}" ]] || extra="${DC_ALT_HOSTS[0]:-}"
+    [[ -n "${extra}" ]] || { echo 'Не задан узел второго ДЦ: --node HOST или DC_ALT_HOSTS в env.sh' >&2; return 1; }
+    for h in "${DC_HOSTS[@]}"; do
+        [[ "${h}" != "${extra}" ]] || { echo "Узел ${extra} входит в DC_HOSTS: нужен узел другого ДЦ" >&2; return 1; }
+    done
+    TARGET_HOSTS=("${DC_HOSTS[@]}" "${extra}")
+    SCOPE_LABEL="dc_plus_node"
 }
 
 chaos_resolve_check_targets() {
@@ -83,6 +103,7 @@ chaos_target_description() {
         node)   printf 'Сервер теста: %s' "${TARGET_HOSTS[0]}" ;;
         dc)     printf 'Серверы теста: ДЦ (%d хостов: %s)' "${#TARGET_HOSTS[@]}" "${TARGET_HOSTS[*]}" ;;
         dc_alt) printf 'Серверы теста: альт. ДЦ (%d хостов: %s)' "${#TARGET_HOSTS[@]}" "${TARGET_HOSTS[*]}" ;;
+        dc_plus_node) printf 'Серверы теста: ДЦ + узел второго ДЦ (%d хостов: %s)' "${#TARGET_HOSTS[@]}" "${TARGET_HOSTS[*]}" ;;
         all)    printf 'Снятие хаоса со всех известных хостов (%d)' "${#TARGET_HOSTS[@]}" ;;
         *)      printf 'Хосты: %s' "${TARGET_HOSTS[*]}" ;;
     esac

@@ -1,0 +1,63 @@
+name: Методика хаос-тестирования v2
+description: Включает замену диска на меньший, разрыв связи двух ЦОД и последовательный перезапуск узлов хранения.
+
+defaults:
+  scope: [node, dc]
+  duration:
+    node: 600
+    dc: 600
+  pause_between_phases: 0
+  pause_between_tests: 1200
+
+tests:
+  - number: "01"
+    scenario: cpu-load
+    params:
+      cpu_percent: 90
+  - number: "02"
+    scenario: mem-load
+    params:
+      mem_percent: 90
+      rate_mb: 500
+  - number: "03"
+    scenario: disk-fail
+  - number: "04"
+    scenario: disk-replace-smaller
+  - number: "05"
+    scenario: net-delay
+    params:
+      delay_ms: 50
+  - number: "06"
+    scenario: net-loss
+    params:
+      loss_percent: 20
+  - number: "07"
+    name: Изоляция узла
+    scenario: net-drop
+    scope: [node]
+  - number: "08"
+    scenario: net-bw
+    params:
+      rate_mbit: 500
+  - number: "09"
+    scenario: dc-partition
+  - number: "10"
+    scenario: proc-freeze
+    scope: [node]
+  - number: "11"
+    scenario: proc-kill
+    scope: [node]
+    params:
+      restart: true
+  - number: "12"
+    scenario: rolling-upgrade
+  - number: "13"
+    name: Изоляция ЦОД
+    scenario: net-drop
+    scope: [dc]
+  - number: "14"
+    scenario: server-stop
+    scope: [node]
+  - number: "15"
+    scenario: storage-rolling-restart
+    duration: 1200

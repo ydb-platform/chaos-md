@@ -1,191 +1,236 @@
-//! Главная раскладка UI.
+mod clock;
+mod dialog;
+mod log;
+mod selector;
+mod status;
+use crate::{
+    app::*,
+    queue::{Kind, Step},
+    theme::*,
+};
+use chrono::Local;
+use ratatui::{
+    prelude::*,
+    widgets::{Block, BorderType, Paragraph},
+};
 
-pub mod clock;
-pub mod config_dialog;
-pub mod confirm;
-pub mod dialog;
-pub mod log;
-pub mod remaining_time;
-pub mod selector;
-pub mod status;
-pub mod timeline;
-
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::Style;
-use ratatui::text::Span;
-use ratatui::widgets::Paragraph;
-use ratatui::Frame;
-
-use crate::app::App;
-
-pub fn draw(f: &mut Frame, app: &App) {
-    let outer = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(0), Constraint::Length(1)])
-        .split(f.area());
-
-    let menu_bar = outer[0];
-    let main_area = outer[1];
-    let status_bar = outer[2];
-
-    // main: левая | (центр + timeline) | (часы + статус)
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Length(24),
-            Constraint::Min(40),
-            Constraint::Length(23),
-        ])
-        .split(main_area);
-
-    // средняя колонка: лог сверху, timeline снизу
-    let mid_rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(0), Constraint::Length(10)])
-        .split(cols[1]);
-
-    // правая колонка: часы сверху, ETE, ETA, статус снизу
-    let right_rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Length(6), Constraint::Length(1), Constraint::Length(1), Constraint::Length(1), Constraint::Min(0)])
-        .split(cols[2]);
-
-    selector::draw(f, app, cols[0]);
-    log::draw(f, app, mid_rows[0]);
-    timeline::draw(f, app, mid_rows[1]);
-    clock::draw(f, app, right_rows[1]);
-    remaining_time::draw(f, app, right_rows[2]);
-    status::draw(f, app, right_rows[5]);
-
-    draw_menu_bar(f, app, menu_bar);
-    draw_status_bar(f, app, status_bar);
-
-    // Диалоги — рендерим поверх всего остального. Приоритет: stop > config > check.
-    if app.stop_confirm_pending {
-        confirm::draw_stop_confirm(f);
-    } else if app.config_dialog_open {
-        config_dialog::draw(f, app);
-    } else {
-        dialog::draw(f, app);
-    }
-}
-
-fn draw_menu_bar(f: &mut Frame, _app: &App, area: Rect) {
-    let style = Style::default()
-        .bg(ratatui::style::Color::Rgb(55, 63, 67))
-        .fg(ratatui::style::Color::Gray);
-
-    let dots = "·".repeat(area.width.saturating_sub(22) as usize);
-    let text = format!(" 🗿 Chaos MD · v{}  {}", env!("CARGO_PKG_VERSION"), dots);
-
-    let p = Paragraph::new(ratatui::text::Line::from(text))
-        .style(style);
-    f.render_widget(p, area);
-}
-
-fn draw_status_bar(f: &mut Frame, app: &App, area: Rect) {
-    use crate::theme;
-    use ratatui::style::{Color, Modifier};
-
-    // Особый случай: ждём ответа «выйти?». Перекрашиваем весь статус-бар.
-    if app.quit_pending {
-        let line = ratatui::text::Line::from(vec![
-            Span::styled(
-                " Выйти из приложения? ",
-                Style::default()
-                    .bg(theme::ERR)
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("  "),
-            Span::styled(
-                " y ",
-                Style::default()
-                    .bg(theme::OK)
-                    .fg(Color::Black)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(" подтвердить    "),
-            Span::styled(
-                " Esc / любая ",
-                Style::default()
-                    .bg(theme::CYBER_GRAY)
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(" отмена"),
-        ]);
-        let p = Paragraph::new(line).style(
-            Style::default()
-                .bg(theme::STATUS_BG_DARK)
-                .fg(Color::White),
-        );
-        f.render_widget(p, area);
+// Полоса замещает правую рамку и не меняет ширину переноса текста.
+fn scrollbar(f: &mut Frame, viewport: Rect, offset: usize, max_offset: usize, color: Color) {
+    if max_offset == 0 || viewport.height < 4 {
         return;
     }
-
-    let style = Style::default()
-        .bg(theme::STATUS_BG_DARK)
-        .fg(theme::DIM);
-
-    // Подсказки зависят от состояния.
-    let mut parts: Vec<(&str, &str)> = vec![
-        ("Tab", "Фокус"),
-        ("↑↓", "Навигация"),
-    ];
-    match app.focus {
-        crate::app::Focus::Selector => {
-            parts.push(("Space/Enter", "Выбрать"));
-        }
-        crate::app::Focus::Log | crate::app::Focus::Timeline => {
-            parts.push(("PgUp/PgDn", "Скролл"));
-        }
+    let height = viewport.height as usize;
+    // Координаты бегунка считаются в половинах строки между стрелками.
+    let track = (height - 2) * 2;
+    let total = height + max_offset;
+    let size = ((track * height + total / 2) / total).clamp(2, track - 1);
+    let start = (offset.min(max_offset) * (track - size) + max_offset / 2) / max_offset;
+    let end = start + size;
+    let column = Rect::new(viewport.right() - 1, viewport.y, 1, viewport.height);
+    let arrow = |enabled| if enabled { bold(color) } else { bold(DIM) }.bg(BAR);
+    line(f, column, 0, Line::styled("^", arrow(offset > 0)));
+    for i in 0..height - 2 {
+        let top = (start..end).contains(&(2 * i));
+        let bottom = (start..end).contains(&(2 * i + 1));
+        let (glyph, style) = match (top, bottom) {
+            (true, true) => ("█", fg(color).bg(BAR)),
+            (true, false) => ("▀", fg(color).bg(BAR)),
+            (false, true) => ("▄", fg(color).bg(BAR)),
+            // Фон виден только в правой четверти ячейки.
+            _ => ("▊", fg(BAR).bg(BORDER)),
+        };
+        line(f, column, i as u16 + 1, Line::styled(glyph, style));
     }
-    parts.push(("c", "Проверка"));
-    parts.push(("i", "Конфиг"));
-    if app.is_running() {
-        parts.push(("S", "Стоп!"));
+    line(
+        f,
+        column,
+        viewport.height - 1,
+        Line::styled("v", arrow(offset < max_offset)),
+    );
+}
+
+fn panel(f: &mut Frame, r: Rect, name: &str, focused: bool) -> Rect {
+    let c = if focused { ACCENT } else { DIM };
+    let b = Block::bordered()
+        .title(Span::styled(format!(" {name} "), bold(c)))
+        .border_type(if focused {
+            BorderType::Double
+        } else {
+            BorderType::Plain
+        })
+        .border_style(fg(if focused { ACCENT } else { BORDER }));
+    let inner = b.inner(r);
+    f.render_widget(b, r);
+    inner
+}
+fn line(f: &mut Frame, r: Rect, y: u16, l: impl Into<Line<'static>>) {
+    if y < r.height {
+        f.render_widget(
+            Paragraph::new(l.into()),
+            Rect::new(r.x, r.y + y, r.width, 1),
+        )
+    }
+}
+fn fit(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        return s.to_string();
+    }
+    if n == 0 {
+        return String::new();
+    }
+    format!("{}…", s.chars().take(n - 1).collect::<String>())
+}
+fn pair(f: &mut Frame, r: Rect, y: u16, left: &str, right: &str, c: Color) {
+    let n = (r.width as usize).saturating_sub(right.chars().count());
+    line(
+        f,
+        r,
+        y,
+        Line::from(vec![
+            Span::styled(format!("{:<n$}", fit(left, n)), fg(DIM)),
+            Span::styled(right.to_string(), bold(c)),
+        ]),
+    )
+}
+fn key(k: &str, s: &str) -> Vec<Span<'static>> {
+    vec![
+        Span::styled(format!(" {k} "), bold(BG).bg(DIM)),
+        Span::styled(format!(" {s} "), fg(TEXT)),
+    ]
+}
+fn footer(f: &mut Frame, a: &App, r: Rect) {
+    let help = if !a.message.is_empty() {
+        Line::styled(format!(" {}", a.message), bold(WARN))
     } else {
-        parts.push(("S", "Запуск"));
+        let mut keys = vec![];
+        match a.dialog {
+            Some(Dialog::Plans) => {
+                keys.extend([("↑↓", "План"), ("Enter", "Открыть"), ("Esc", "Назад")])
+            }
+            Some(Dialog::Start | Dialog::Stop | Dialog::Quit) => keys.extend([
+                ("← →", "Выбор"),
+                ("Enter", "Подтвердить"),
+                ("Esc", "Отмена"),
+            ]),
+            Some(Dialog::Edit) if a.edit.is_none() => keys.extend([
+                ("↑↓", "Поле"),
+                ("Enter", "Изменить"),
+                ("R", "По умолчанию"),
+                ("Esc", "Отмена"),
+            ]),
+            Some(Dialog::Help | Dialog::Description | Dialog::Settings) => {
+                keys.extend([("↑↓", "Прокрутка"), ("Esc", "Закрыть")])
+            }
+            _ if a.edit.is_some() => {
+                keys.extend([("Enter", "Принять"), ("Esc", "Отменить"), ("Tab", "Дальше")])
+            }
+            _ if a.check_dialog.is_some() => keys.extend([("↑↓", "Прокрутка"), ("Esc", "Закрыть")]),
+            _ => {
+                keys.push(("H", "Справка"));
+                if a.focus == Focus::Tests && a.current().is_some() {
+                    keys.push(("T", "О тесте"));
+                    if !a.is_running() && r.width >= 93 {
+                        keys.push(("E", "Правка"))
+                    }
+                }
+                keys.push(("I", "Настройки"));
+                if r.width >= 90 {
+                    keys.push(("Tab", "Зона"))
+                }
+                if !a.is_running() {
+                    keys.extend([("V", "Вид"), ("P", "Планы")])
+                }
+                keys.extend([
+                    (
+                        "S",
+                        if a.is_running() {
+                            "Стоп"
+                        } else {
+                            "Запуск"
+                        },
+                    ),
+                    ("Q", "Выход"),
+                ]);
+                if a.focus == Focus::Tests && !a.dry_run && !a.is_running() && r.width >= 111 {
+                    keys.push(("C", "Проверка"))
+                }
+            }
+        }
+        Line::from(
+            keys.into_iter()
+                .flat_map(|(k, s)| key(k, s))
+                .collect::<Vec<_>>(),
+        )
+    };
+    f.render_widget(Paragraph::new(help).style(fg(TEXT).bg(BAR)), r)
+}
+pub fn draw(f: &mut Frame, a: &App) {
+    let area = f.area();
+    f.render_widget(Block::default().style(fg(TEXT).bg(BG)), area);
+    if area.width < 80 || area.height < 23 {
+        line(f, area, 0, "Chaos MD: нужно окно от 80 × 23".to_string());
+        if !a.is_running() {
+            line(f, area, 1, "Q Выход".to_string());
+        } else {
+            line(f, area, 1, "Идут испытания. Увеличьте окно.".to_string())
+        }
+        return;
     }
-    parts.push(("q", "Выход"));
-
-    let mut left_spans = Vec::new();
-    for (k, v) in parts {
-        left_spans.push(Span::styled(
-            format!(" {k} "),
-            Style::default()
-                .bg(theme::CYBER_GRAY)
-                .fg(theme::OK)
-                .add_modifier(Modifier::BOLD),
-        ));
-        left_spans.push(Span::styled(
-            format!(" {v}  "),
-            Style::default()
-                .bg(theme::STATUS_BG_DARK)
-                .fg(Color::White),
-        ));
-    }
-
-    let right_text = " YDB · 2026 ";
-    let right_style = Style::default()
-        .bg(theme::STATUS_BG_DARK)
-        .fg(theme::DIM)
-        .add_modifier(Modifier::BOLD);
-    let right_p = Paragraph::new(ratatui::text::Line::from(right_text))
-        .style(right_style)
-        .alignment(ratatui::layout::Alignment::Right);
-
-    let left_p = Paragraph::new(ratatui::text::Line::from(left_spans)).style(style);
-
-    let layout = Layout::default()
-        .direction(ratatui::layout::Direction::Horizontal)
-        .constraints([
-            ratatui::layout::Constraint::Min(0),
-            ratatui::layout::Constraint::Length(right_text.len() as u16),
-        ])
-        .split(area);
-
-    f.render_widget(left_p, layout[0]);
-    f.render_widget(right_p, layout[1]);
+    let [top, main, bottom] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    let prefix = format!(
+        " 🗿 Chaos MD · v{} │ {} ",
+        env!("CARGO_PKG_VERSION"),
+        if a.active == 0 {
+            "Каталог"
+        } else {
+            "План"
+        }
+    );
+    f.render_widget(
+        Paragraph::new(Line::styled(prefix, bold(ACCENT))).style(fg(TEXT).bg(BAR)),
+        top,
+    );
+    let stand = fit(&a.stand(), top.width.saturating_sub(38) as usize);
+    f.render_widget(
+        Paragraph::new(format!("{stand} "))
+            .right_aligned()
+            .style(fg(TEXT)),
+        Rect::new(top.x + 36, top.y, top.width - 36, 1),
+    );
+    let wide = area.width >= 100;
+    let [left, mid, right] = Layout::horizontal([
+        Constraint::Length(if area.width >= 120 {
+            41
+        } else if wide {
+            35
+        } else {
+            30
+        }),
+        Constraint::Min(22),
+        Constraint::Length(if wide { 31 } else { 22 }),
+    ])
+    .areas(main);
+    let [logs, q] = Layout::vertical([
+        Constraint::Min(6),
+        Constraint::Length((main.height / 3).clamp(7, 12)),
+    ])
+    .areas(mid);
+    let preview = if a.is_running() {
+        Ok(a.queue.clone())
+    } else {
+        a.view().queue()
+    };
+    let problem = preview.as_ref().err().map(|e| format!("{e:#}"));
+    let steps = preview.unwrap_or_default();
+    selector::draw(f, a, left, !steps.is_empty());
+    log::draw(f, a, logs);
+    status::queue(f, a, q, &steps);
+    status::draw(f, a, right, &steps, problem);
+    footer(f, a, bottom);
+    dialog::draw(f, a, &steps)
 }
