@@ -48,6 +48,8 @@ CLUSTER_HOSTS=(
 )
 
 BLADE_REMOTE="cd && sudo ./blade"
+# auto выбирает способ на узле; systemd требует systemd-run; nohup сохраняет прежний запуск.
+CHAOS_BACKGROUND_MODE="${CHAOS_BACKGROUND_MODE:-auto}"
 
 LOG_TZ="Europe/Moscow"
 LOG_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/logs"

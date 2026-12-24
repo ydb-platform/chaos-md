@@ -51,21 +51,38 @@ nemesis_blade_cmd_mem_cache() {
         "${MEM_PERCENT}" "${BLADE_TIMEOUT}"
 }
 
+_blade_create() {
+    local host=$1 args=$2 prelude
+    # Явная команда оператора (в том числе уже с --scope) остаётся без обёрток.
+    if [[ $BLADE_REMOTE != 'cd && sudo ./blade' && $BLADE_REMOTE != 'cd && sudo -n ./blade' ]]; then
+        echo "$host: используется своя команда BLADE_REMOTE, CHAOS_BACKGROUND_MODE не применяется" >&2
+        ssh ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} "$host" "$BLADE_REMOTE $args"
+        return
+    fi
+    # Список аргументов разбирается один раз. После ошибки create не повторяем.
+    prelude=$(chaos_background_script) || return 1
+    ssh ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} "$host" "bash -s" <<<"$prelude
+set -e
+cd
+set -- ./blade $args
+bg_select systemd-run --scope --quiet \"\$@\"
+if [[ \$bg_backend == systemd ]]; then
+    sudo -n systemd-run --scope --quiet \"\$@\"
+else
+    sudo -n \"\$@\"
+fi"
+}
+
 # Запустить blade-эксперимент на хосте, сохранить UID.
 nemesis_blade_run() {
     local host="$1" suffix="$2"; shift 2
     local args="$*"
 
     log_chaos_apply "blade ${host} [${suffix}]: ${args}"
-    chaos_term_remote_cmd "ssh ${host}  ${BLADE_REMOTE} ${args}"
-
-    local _bk _kl
-    _bk="${BLADE_REMOTE} ${args}"
-    _kl=$(chaos_remote_line_kind "${_bk}")
-    case "${_kl}" in on | off) chaos_log_remote_line "${_kl}" "${_bk}" ;; *) log "  ${_bk}" ;; esac
+    chaos_term_remote_cmd "ssh ${host}  blade ${args}"
 
     local out
-    out=$(ssh ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} "${host}" "${BLADE_REMOTE} ${args}")
+    out=$(_blade_create "$host" "$args") || return 1
     log "blade ${host} [${suffix}]: ${out}"
 
     local uid; uid=$(echo "${out}" | _blade_extract_uid)

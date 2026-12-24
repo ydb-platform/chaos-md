@@ -31,6 +31,7 @@ Chaos MD — набор инструментов для проведения у�
 │   ├── timeline.sh     — log_tl() → logs/timeline.log + Grafana-аннотации
 │   ├── grafana.sh      — региональные аннотации Grafana (опционально)
 │   ├── ssh.sh          — обёртки ssh/scp с подсветкой команд и dry-run
+│   ├── background.sh   — выбор способа запуска фоновых процессов на узле
 │   ├── cli.sh          — общий парсер флагов (-1/-4/-A/-t/-D/-C/-H/--hosts/--json/-h)
 │   ├── hosts.sh        — преобразование scope → TARGET_HOSTS
 │   ├── ports.sh        — разбор YDB_PORTS (диапазоны)
@@ -39,6 +40,7 @@ Chaos MD — набор инструментов для проведения у�
 │   └── test_runner.sh  — chaos_run_window: apply → wait_with_timer → teardown
 ├── nemesis/                             # инструменты воздействия
 │   ├── blade.sh        — ChaosBlade (cpu-load, mem-load)
+│   ├── recovery.sh     — общий откат по таймеру или по команде -D
 │   ├── tc.sh           — Linux tc: netem + tbf
 │   ├── tc-remote.sh    — удалённый жизненный цикл tc и аварийное снятие
 │   ├── iptables.sh     — iptables/ip6tables (net-drop)
@@ -126,11 +128,39 @@ cp env.example.sh env-stand.sh
 | `CHAOS_IPTABLES_CHAIN` | Префикс цепочек операций net-drop (по умолчанию `YDB_CHAOS_FW`) |
 | `NET_IFACES`, `NET_IFACES_TABLE` | Список сетевых интерфейсов; таблица «шаблон хоста → список iface» |
 | `CHAOS_BLADE_CPU_LOAD_TEMPLATE` и др. | Шаблоны команд ChaosBlade с плейсхолдерами `@CPU_PERCENT@` и т.д. |
+| `CHAOS_BACKGROUND_MODE` | Запуск фоновых процессов на узле: `auto` (по умолчанию), `systemd` или `nohup` |
 | `CHAOS_DISK_RESTART_MODE` | Режим перезапуска при [отказе диска](docs/disk-fail.md): `storage`, `pdisk` или `none` |
 | `CHAOS_SMALL_DISK_HOOK` | Способ [замены диска](docs/disk-replace-smaller.md). Режим `builtin` по очереди очищает оба раздела YDB. Нужны `CHAOS_SMALL_DISK_DEVICE`, `CHAOS_SMALL_DISK_PARTUUID` и `CHAOS_ORIGINAL_DISK_PARTUUID` |
 | `CHAOS_DC_PARTITION_HOOK` | Способ [разрыва связи между двумя ЦОД](docs/dc-partition.md). Для `builtin` нужны `CHAOS_DC_THIRD_HOST` и доступный порт `CHAOS_DC_PROBE_PORT` |
 | `CHAOS_STORAGE_ROLLING_HOSTS`, `CHAOS_STORAGE_HEALTH_HOOK` | Узлы и проверка восстановления при [последовательном перезапуске](docs/storage-rolling-restart.md) |
 | `GRAFANA_URL`, `GRAFANA_TOKEN` | Опционально: аннотации хаос-окон в Grafana |
+
+### Фоновые процессы после выхода из SSH
+
+Обычно достаточно режима `auto`. Если на узле включён `KillUserProcesses=yes`, можно явно выбрать `systemd`. В `env.sh` для этого нужны две строки:
+
+```bash
+CHAOS_BACKGROUND_MODE=systemd
+BLADE_REMOTE="cd && sudo ./blade"
+```
+
+Скрипт сам добавит `systemd-run --scope`. Фоновый процесс останется в отдельной группе после закрытия SSH-сессии. Менять настройки `sshd` и `systemd-logind` не нужно.
+
+| Режим | Как скрипт запускает процесс |
+|---|---|
+| `auto` | Проверяет на узле доступность systemd и нужных команд. Если нужен `sudo`, проверяет права на конкретную команду через `sudo -n -l`. Если проверка не прошла, выбирает `nohup`. |
+| `systemd` | Запускает процесс через `systemd-run --scope`. Нужны права создать системную группу без запроса пароля. Для обработчиков обычного пользователя нужна команда `setpriv`, чтобы вернуть им права этого пользователя. |
+| `nohup` | Оставляет процессы в группе SSH-сессии. Если через `busctl` видно, что `KillUserProcesses=yes` действует на этого пользователя, скрипт запрещает запуск. Если политику прочитать нельзя, скрипт не обнаружит ограничение. |
+
+Скрипт выводит выбранный способ запуска. Если команда завершилась ошибкой, скрипт не повторяет её в другом режиме.
+
+**ChaosBlade.** Режим влияет только на `blade create`. Нагрузку снимает сам ChaosBlade по `--timeout`. Если в `BLADE_REMOTE` задана своя команда, например уже с `systemd-run`, скрипт выполняет её как есть. Выбор режима и проверка `KillUserProcesses` для неё не действуют. Стандартная команда поддерживает и `sudo -n`.
+
+**Восстановление.** В обоих режимах время отсчитывает фоновый скрипт, а не таймер systemd. Для него нужны `nohup` и `flock`. Для досрочного восстановления (`-D`) нужен тот же пользователь SSH. Спящий обработчик может остаться до конца срока, но повторно команду не выполнит.
+
+В каталоге `~/.local/state/chaos-md/` на узле хранятся команда восстановления `restore.sh`, журнал `timer.log` и файл активной операции `current`. Для `proc-freeze` они лежат в подкаталоге `freeze`, для `server-stop` в `services`, для `rolling-upgrade` в `upgrade`, для `disk-fail` без PDisk в `disk`.
+
+Режим также действует на обработчики `tc`, `iptables`, PDisk и на `PROC_RESTART_CMD`. Встроенные сценарии `dc-partition` и `disk-replace-smaller` сохраняют свои таймеры `systemd-run --user` с `Linger=yes`.
 
 ## Единый CLI всех тестов
 

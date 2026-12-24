@@ -44,7 +44,7 @@ done
 # Apply: на каждом хосте параллельно ram + cache (два UID на хост).
 _apply_one_host() {
     local host="$1"
-    nemesis_blade_run "${host}" "ram" "$(nemesis_blade_cmd_mem_ram)"
+    nemesis_blade_run "${host}" "ram" "$(nemesis_blade_cmd_mem_ram)" || return 1
     nemesis_blade_run "${host}" "cache" "$(nemesis_blade_cmd_mem_cache)"
 }
 

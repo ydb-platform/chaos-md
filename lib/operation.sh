@@ -37,7 +37,8 @@ chaos_operation_prepare() {
         }
         CHAOS_OPERATION_ID="${value}"
         CHAOS_OPERATION_EXPLICIT=true
-    elif [[ -z "${CHAOS_OPERATION_ID}" ]]; then
-        CHAOS_OPERATION_ID="$(chaos_operation_generate)"
     fi
+    # Два запуска с одинаковым --operation не должны снимать воздействие друг друга.
+    CHAOS_RUN_ID="$(chaos_operation_generate)" || return 1
+    CHAOS_OPERATION_ID="${CHAOS_OPERATION_ID:-$CHAOS_RUN_ID}"
 }
