@@ -24,14 +24,7 @@
 # ============================================================================
 # 3) Rolling upgrade бинарника (тест 10)
 # ============================================================================
-#   nemesis_systemd_upgrade_svc_stop      <host>
-#   nemesis_systemd_upgrade_svc_start     <host>
-#   nemesis_systemd_upgrade_backup        <host>  # globals: YDBD_BIN, BACKUP_FILE
-#   nemesis_systemd_upgrade_extract       <host> <ydbd_path_in_archive>
-#   nemesis_systemd_upgrade_place         <host>
-#   nemesis_systemd_upgrade_restore       <host>
-#   nemesis_systemd_upgrade_arm_timer     <host>  # globals: TIMEOUT, YDBD_BIN, BACKUP_FILE
-#   nemesis_systemd_upgrade_disarm_timer  <host>
+#   nemesis_systemd_upgrade <host> apply <ydbd_path_in_archive> | restore
 #   nemesis_systemd_upgrade_check         <host>
 #
 # Общая проверка состояния юнитов:
@@ -49,89 +42,38 @@ nemesis_systemd_check() {
 # 1) Тест 12: stop с авто-стартом по таймеру.
 # ----------------------------------------------------------------------------
 
-_systemd_tenants_b64() {
-    if command -v base64 >/dev/null 2>&1; then
-        printf '%s\n' "${YDBD_TENANT_SERVICES[@]}" | base64 -w0 2>/dev/null \
-            || printf '%s\n' "${YDBD_TENANT_SERVICES[@]}" | base64 | tr -d '\n'
-    else
-        echo "Нужен base64 на управляющем хосте" >&2
-        exit 1
-    fi
-}
-
 nemesis_systemd_stop_apply() {
-    local host="$1" timeout_s="$2"
-    local _t64 _env
-    _t64="$(_systemd_tenants_b64)"
-    _env="$(printf 'export CHAOS_SLEEP=%q TENANTS_B64=%q STORAGE_SERVICE=%q' \
-                "${timeout_s}" "${_t64}" "${YDBD_STORAGE_SERVICE}")"
-
-    log_chaos_apply "Остановка ydbd-юнитов на ${host} (storage + ${#YDBD_TENANT_SERVICES[@]} tenant), авто-старт через ${timeout_s}s"
-    chaos_term_remote_cmd "ssh ${host}  systemctl stop tenants+storage; nohup sleep ${timeout_s} && systemctl start"
-
-    local remote_script
+    local host=$1 timeout_s=$2 args remote_script
+    printf -v args ' %q' "$timeout_s" "$YDBD_STORAGE_SERVICE" "${YDBD_TENANT_SERVICES[@]}"
+    log_chaos_apply "Остановка служб на $host, автоматический запуск через ${timeout_s}с"
+    chaos_term_remote_cmd "ssh $host  systemctl stop tenants + storage"
     remote_script=$(cat <<'REMOTE'
 set -euo pipefail
-readarray -t TENANTS < <(printf '%s' "${TENANTS_B64}" | base64 -d)
-printf '%s\n' "${TENANTS[@]}" > /tmp/svc-chaos.units
-if ((${#TENANTS[@]})); then
-    sudo systemctl stop "${TENANTS[@]}"
-fi
-sudo systemctl stop "${STORAGE_SERVICE}"
-cat > /tmp/svc-chaos-recover.sh <<'EOS'
-#!/usr/bin/env bash
-set -euo pipefail
-trap 'rm -f /tmp/svc-chaos.pid /tmp/svc-chaos.units /tmp/svc-chaos-recover.sh' EXIT
-sleep "${CHAOS_SLEEP}"
-readarray -t _u < <(awk 'NF' /tmp/svc-chaos.units 2>/dev/null || true)
-sudo systemctl reset-failed "${STORAGE_SERVICE}" 2>/dev/null || true
-if ((${#_u[@]})); then
-    for _x in "${_u[@]}"; do sudo systemctl reset-failed "${_x}" 2>/dev/null || true; done
-fi
-sudo systemctl start "${STORAGE_SERVICE}"
-sleep 3
-if ((${#_u[@]})); then sudo systemctl start "${_u[@]}"; fi
-EOS
-chmod +x /tmp/svc-chaos-recover.sh
-nohup /tmp/svc-chaos-recover.sh >/dev/null 2>&1 &
-_rec_pid=$!
-disown -h "${_rec_pid}" 2>/dev/null || disown 2>/dev/null || true
-echo "${_rec_pid}" > /tmp/svc-chaos.pid
+seconds=$1 storage=$2
+shift 2
+
+recover_services() {
+    local storage=$1
+    shift
+    sudo -n systemctl reset-failed "$storage" "$@" 2>/dev/null || true
+    sudo -n systemctl start "$storage"
+    sleep 3
+    if (( $# )); then sudo -n systemctl start "$@"; fi
+}
+recovery_reserve services
+recovery_arm "$seconds" recover_services "$storage" "$@"
+if (( $# )); then sudo -n systemctl stop "$@"; fi
+sudo -n systemctl stop "$storage"
 REMOTE
 )
-    chaos_log_remote_script "Удалённый скрипт systemd stop+timer, хост ${host}" "${remote_script}"
-    ssh "${SSH_OPTS[@]}" "${host}" "${_env}; bash -s" <<<"${remote_script}"
+    chaos_log_remote_script "Остановка служб на $host" "$remote_script"
+    chaos_ssh_recovery "$host" "$remote_script" "bash -s --$args"
 }
 
 nemesis_systemd_stop_teardown() {
-    local host="$1"
-    local _t64 _env
-    _t64="$(_systemd_tenants_b64)"
-    _env="$(printf 'export TENANTS_B64=%q STORAGE_SERVICE=%q' "${_t64}" "${YDBD_STORAGE_SERVICE}")"
-    chaos_term_remote_cmd "ssh ${host}  kill bg-timer; systemctl reset-failed; systemctl start storage+tenants"
-    local remote_script
-    remote_script=$(cat <<'REMOTE'
-set -euo pipefail
-readarray -t TENANTS < <(printf '%s' "${TENANTS_B64}" | base64 -d)
-if [ -f /tmp/svc-chaos.pid ]; then
-    _rp="$(tr -d '[:space:]' < /tmp/svc-chaos.pid || true)"
-    if [[ -n "${_rp}" ]] && kill -0 "${_rp}" 2>/dev/null; then
-        kill "${_rp}" 2>/dev/null || true
-    fi
-    rm -f /tmp/svc-chaos.pid
-fi
-rm -f /tmp/svc-chaos.units /tmp/svc-chaos-recover.sh
-sudo systemctl reset-failed "${STORAGE_SERVICE}" 2>/dev/null || true
-if ((${#TENANTS[@]})); then
-    for _u in "${TENANTS[@]}"; do sudo systemctl reset-failed "${_u}" 2>/dev/null || true; done
-fi
-sudo systemctl start "${STORAGE_SERVICE}"
-sleep 3
-if ((${#TENANTS[@]})); then sudo systemctl start "${TENANTS[@]}"; fi
-REMOTE
-)
-    chaos_log_remote_script "Удалённый скрипт systemd stop teardown, хост ${host}" "${remote_script}"
-    ssh "${SSH_OPTS[@]}" "${host}" "${_env}; bash -s" <<<"${remote_script}"
+    local host=$1
+    chaos_term_remote_cmd "ssh $host  systemctl start storage + tenants"
+    chaos_ssh_recovery "$host" 'set -euo pipefail; recovery_restore services'
 }
 
 nemesis_systemd_stop_apply_all() {
@@ -185,161 +127,63 @@ REMOTE
 #                          YDBD_STORAGE_SERVICE, YDBD_TENANT_UNIT_GLOB.
 # ----------------------------------------------------------------------------
 
-# stop tenants + storage; список tenant сохраняется в /tmp/upgrade-chaos.units.
-nemesis_systemd_upgrade_svc_stop() {
-    local host="$1"
-    chaos_term_remote_cmd "ssh ${host}  systemctl stop tenants + storage"
-    local remote_script
-    remote_script=$(cat <<REMOTE
-multi_units=\$(systemctl list-units '${YDBD_TENANT_UNIT_GLOB}' --state=running --no-legend 2>/dev/null | awk '{print \$1}' | tr '\n' ' ')
-if [ -z "\${multi_units}" ]; then
-    multi_units=\$(systemctl list-units '${YDBD_TENANT_UNIT_GLOB}' --all --no-legend 2>/dev/null | awk '{print \$1}' | tr '\n' ' ')
-fi
-echo "\${multi_units}" > /tmp/upgrade-chaos.units
-echo "Остановка tenant: \${multi_units}"
-sudo systemctl stop \${multi_units} 2>/dev/null || true
-echo 'Остановка storage...'
-sudo systemctl stop ${YDBD_STORAGE_SERVICE}
-REMOTE
-)
-    chaos_log_remote_script "Удалённый скрипт upgrade svc stop, хост ${host}" "${remote_script}"
-    ssh "${SSH_OPTS[@]}" "${host}" "bash -s" <<<"${remote_script}"
-}
-
-nemesis_systemd_upgrade_svc_start() {
-    local host="$1"
-    chaos_term_remote_cmd "ssh ${host}  systemctl start storage + tenants"
-    local remote_script
-    remote_script=$(cat <<REMOTE
+# Одну и ту же копию восстанавливают таймер, штатное завершение и -D.
+nemesis_systemd_upgrade() {
+    local host=$1 action=$2 path=${3:-} args remote_script
+    if [[ $action == restore ]]; then
+        chaos_term_remote_cmd "ssh $host  rolling-upgrade restore"
+        chaos_ssh_recovery "$host" 'set -euo pipefail; recovery_restore upgrade'
+        return
+    fi
+    [[ $action == apply && -n $path ]] || return 1
+    printf -v args ' %q' "$BACKUP_FILE" "$YDBD_BIN" "$YDBD_STORAGE_SERVICE" \
+        "$YDBD_TENANT_UNIT_GLOB" "$TIMEOUT" "$DIST_NAME" "$path"
+    chaos_term_remote_cmd "ssh $host  rolling-upgrade $action: $YDBD_BIN, копия ~/$BACKUP_FILE"
+    remote_script=$(cat <<'REMOTE'
 set -euo pipefail
-multi_units=\$(cat /tmp/upgrade-chaos.units 2>/dev/null || echo '')
-echo 'Запуск storage...'
-sudo systemctl start ${YDBD_STORAGE_SERVICE}
-sleep 3
-if [ -n "\${multi_units}" ]; then
-    echo "Запуск tenant: \${multi_units}"
-    sudo systemctl start \${multi_units}
+backup=$HOME/$1 bin=$2 storage=$3 glob=$4 seconds=$5 archive=$HOME/$6 path=$7
+
+install_version() {
+    local src=$1 dst=$2 service=$3
+    shift 3
+    [[ -s $src ]] || { echo "Не найден бинарник $src" >&2; return 1; }
+    if (( $# )); then sudo -n systemctl stop "$@" || true; fi
+    sudo -n systemctl stop "$service"
+    sudo -n cp -- "$src" "$dst"
+    sudo -n chmod +x "$dst"
+    sudo -n systemctl start "$service"
+    sleep 3
+    if (( $# )); then sudo -n systemctl start "$@"; fi
+}
+
+# Проверка и запись резервной копии выполняются под одной блокировкой.
+recovery_reserve upgrade
+new=$recovery_dir/ydbd.new
+trap 'rm -f -- "$new"' EXIT
+tar -xOf "$archive" -- "$path" > "$new"
+[[ -s $new ]]
+mkdir -p "$(dirname "$backup")"
+sudo -n cp -- "$bin" "$backup"
+sudo -n chown "$(id -u):$(id -g)" "$backup"
+systemctl list-units "$glob" --state=running --no-legend | awk '{print $1}' > "$recovery_dir/units"
+if [[ ! -s $recovery_dir/units ]]; then
+    systemctl list-units "$glob" --all --no-legend | awk '{print $1}' > "$recovery_dir/units"
 fi
+readarray -t tenants < "$recovery_dir/units"
+recovery_arm "$seconds" install_version "$backup" "$bin" "$storage" "${tenants[@]}"
+finish_upgrade() {
+    local rc=$?
+    rm -f -- "$new"
+    if (( rc )); then
+        bash "$recovery_dir/restore.sh" || return 1
+        rm -f -- "$recovery_dir/current"
+    fi
+}
+trap finish_upgrade EXIT
+install_version "$new" "$bin" "$storage" "${tenants[@]}"
 REMOTE
 )
-    chaos_log_remote_script "Удалённый скрипт upgrade svc start, хост ${host}" "${remote_script}"
-    ssh "${SSH_OPTS[@]}" "${host}" "bash -s" <<<"${remote_script}"
-}
-
-nemesis_systemd_upgrade_backup() {
-    local host="$1"
-    log "Бэкап ${YDBD_BIN} → ~/${BACKUP_FILE}"
-    chaos_term_remote_cmd "ssh ${host}  cp ${YDBD_BIN} ~/${BACKUP_FILE}"
-    local remote_script
-    remote_script=$(cat <<REMOTE
-mkdir -p "\$(dirname ~/${BACKUP_FILE})"
-sudo cp ${YDBD_BIN} ~/${BACKUP_FILE}
-sudo chown \$(id -u):\$(id -g) ~/${BACKUP_FILE}
-REMOTE
-)
-    chaos_log_remote_script "Удалённый скрипт upgrade backup, хост ${host}" "${remote_script}"
-    ssh "${SSH_OPTS[@]}" "${host}" "bash -s" <<<"${remote_script}"
-}
-
-nemesis_systemd_upgrade_extract() {
-    local host="$1" ydbd_path="$2"
-    local strip
-    strip=$(echo "${ydbd_path}" | tr -cd '/' | wc -c | tr -d ' ')
-    log "Распаковка ${ydbd_path} (strip=${strip}) → /tmp/ydbd.new"
-    chaos_term_remote_cmd "ssh ${host}  tar x ${DIST_NAME} → /tmp/ydbd.new"
-    local remote_script="tar x -C /tmp/ --strip-components=${strip} -f ~/${DIST_NAME} ${ydbd_path} && mv /tmp/ydbd /tmp/ydbd.new"
-    chaos_log_remote_script "Удалённый скрипт upgrade extract, хост ${host}" "${remote_script}"
-    ssh "${SSH_OPTS[@]}" "${host}" "bash -s" <<<"${remote_script}"
-}
-
-nemesis_systemd_upgrade_place() {
-    local host="$1"
-    log "Установка нового бинарника: /tmp/ydbd.new → ${YDBD_BIN}"
-    chaos_term_remote_cmd "ssh ${host}  cp /tmp/ydbd.new → ${YDBD_BIN}"
-    local remote_script
-    remote_script=$(cat <<REMOTE
-set -euo pipefail
-sudo cp /tmp/ydbd.new ${YDBD_BIN}
-sudo chmod +x ${YDBD_BIN}
-rm -f /tmp/ydbd.new
-echo "Версия: \$(sudo ${YDBD_BIN} --version 2>&1 | head -1 || echo '?')"
-REMOTE
-)
-    chaos_log_remote_script "Удалённый скрипт upgrade place, хост ${host}" "${remote_script}"
-    ssh "${SSH_OPTS[@]}" "${host}" "bash -s" <<<"${remote_script}"
-}
-
-nemesis_systemd_upgrade_restore() {
-    local host="$1"
-    log "Откат бинарника: ~/${BACKUP_FILE} → ${YDBD_BIN}"
-    chaos_term_remote_cmd "ssh ${host}  cp бэкап → ${YDBD_BIN}"
-    local remote_script
-    remote_script=$(cat <<REMOTE
-set -euo pipefail
-if [ ! -f ~/${BACKUP_FILE} ]; then
-    echo 'ОШИБКА: бэкап не найден' >&2
-    exit 1
-fi
-sudo cp ~/${BACKUP_FILE} ${YDBD_BIN}
-sudo chmod +x ${YDBD_BIN}
-echo "Версия: \$(sudo ${YDBD_BIN} -V 2>&1 | grep 'Branch:' | awk '{print \$2}' || echo '?')"
-REMOTE
-)
-    chaos_log_remote_script "Удалённый скрипт upgrade restore, хост ${host}" "${remote_script}"
-    ssh "${SSH_OPTS[@]}" "${host}" "bash -s" <<<"${remote_script}"
-}
-
-nemesis_systemd_upgrade_arm_timer() {
-    local host="$1"
-    chaos_term_remote_cmd "ssh ${host}  nohup auto-rollback через ${TIMEOUT}s"
-    local remote_script exported
-    exported="$(printf 'export UPGRADE_TIMEOUT=%q UPGRADE_BACKUP=%q UPGRADE_BIN=%q UPGRADE_STORAGE=%q' \
-        "$TIMEOUT" "$BACKUP_FILE" "$YDBD_BIN" "$YDBD_STORAGE_SERVICE")"
-    remote_script=$(cat <<REMOTE
-set -euo pipefail
-if [ -f /tmp/upgrade-chaos.pid ]; then
-    kill "\$(cat /tmp/upgrade-chaos.pid)" 2>/dev/null || true
-    rm -f /tmp/upgrade-chaos.pid
-fi
-cat > /tmp/upgrade-chaos-recover.sh <<'RECOVERY'
-#!/usr/bin/env bash
-set -euo pipefail
-trap 'rm -f /tmp/upgrade-chaos.pid /tmp/upgrade-chaos.units /tmp/upgrade-chaos-recover.sh' EXIT
-sleep "\${UPGRADE_TIMEOUT}"
-multi_units=()
-read -r -a multi_units < /tmp/upgrade-chaos.units || true
-if ((\${#multi_units[@]})); then sudo systemctl stop "\${multi_units[@]}" || true; fi
-sudo systemctl stop "\${UPGRADE_STORAGE}"
-sudo cp "\${HOME}/\${UPGRADE_BACKUP}" "\${UPGRADE_BIN}"
-sudo chmod +x "\${UPGRADE_BIN}"
-sudo systemctl start "\${UPGRADE_STORAGE}"
-sleep 3
-if ((\${#multi_units[@]})); then sudo systemctl start "\${multi_units[@]}"; fi
-RECOVERY
-chmod +x /tmp/upgrade-chaos-recover.sh
-${exported}
-nohup /tmp/upgrade-chaos-recover.sh >/tmp/upgrade-chaos-recover.log 2>&1 &
-echo \$! > /tmp/upgrade-chaos.pid
-REMOTE
-)
-    chaos_log_remote_script "Удалённый скрипт upgrade arm timer, хост ${host}" "${remote_script}"
-    ssh "${SSH_OPTS[@]}" "${host}" "bash -s" <<<"${remote_script}"
-}
-
-nemesis_systemd_upgrade_disarm_timer() {
-    local host="$1"
-    chaos_term_remote_cmd "ssh ${host}  kill auto-rollback timer"
-    local remote_script
-    remote_script=$(cat <<REMOTE
-if [ -f /tmp/upgrade-chaos.pid ]; then
-    kill \$(cat /tmp/upgrade-chaos.pid) 2>/dev/null || true
-    rm -f /tmp/upgrade-chaos.pid
-fi
-rm -f /tmp/upgrade-chaos-recover.sh /tmp/upgrade-chaos.units
-REMOTE
-)
-    chaos_log_remote_script "Удалённый скрипт upgrade disarm timer, хост ${host}" "${remote_script}"
-    ssh "${SSH_OPTS[@]}" "${host}" "bash -s" <<<"${remote_script}"
+    chaos_ssh_recovery "$host" "$remote_script" "bash -s --$args"
 }
 
 nemesis_systemd_upgrade_check() {
@@ -363,9 +207,9 @@ fi
 echo '=== Сервисы ==='
 systemctl list-units --type=service --all --no-legend 2>/dev/null | grep -E 'kikimr|ydbd' || true
 echo '=== Таймер ==='
-if [ -f /tmp/upgrade-chaos.pid ]; then
-    pid=\$(cat /tmp/upgrade-chaos.pid)
-    if kill -0 "\${pid}" 2>/dev/null; then echo "  активен pid=\${pid}"; else echo '  pid-файл есть, процесс мёртв'; fi
+current="\$HOME/.local/state/chaos-md/upgrade/current"
+if [[ -s \$current ]] && read -r op pid < "\$current" && [[ \$pid =~ ^[1-9][0-9]*$ ]] && kill -0 "\$pid" 2>/dev/null; then
+    echo "  активен таймер операции \${op%%:*} (pid=\$pid)"
 else
     echo '  не активен'
 fi

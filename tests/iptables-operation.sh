@@ -109,7 +109,14 @@ STATE="${TMP}/state"
 CHAIN1="YDB_CHAOS_${OP1:0:16}"
 CHAIN2="YDB_CHAOS_${OP2:0:16}"
 
-run_remote() { "${BASH}" "${REMOTE}" "$@"; }
+run_remote() {
+    {
+        cat "$ROOT/lib/background.sh"
+        echo 'busctl() { echo "b false"; }'
+        echo 'CHAOS_BACKGROUND_MODE=nohup'
+        cat "$REMOTE"
+    } | "$BASH" -s -- "$@"
+}
 state_index=0
 next_state() { state_index=$((state_index + 1)); STATE="${TMP}/state${state_index}"; }
 

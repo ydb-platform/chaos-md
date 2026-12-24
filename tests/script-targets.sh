@@ -136,3 +136,26 @@ CHAOS_DISK_RESTART_MODE=pdisk "${BASH_BIN}" "${SANDBOX}/03-disk-fail.sh" --hosts
 if "${BASH_BIN}" "${SANDBOX}/03-disk-fail.sh" --hosts selected-a --restart-mode unknown; then exit 1; fi
 [[ ! -s "$CALLS" ]]
 printf '03-disk-fail.sh: restart mode, precedence and saved recovery passed\n'
+
+# Для обновления и отката должен использоваться один и тот же явный хост.
+cat > "$SANDBOX/nemesis/systemd.sh" <<'STUB'
+SSH_OPTS=()
+chaos_term_remote_cmd() { :; }
+ssh() {
+    [[ $1 == selected-a ]] || return 1
+    case $2 in
+        *wc*) echo 0 ;;
+        *tar*) echo pkg/bin/ydbd ;;
+        *) return 1 ;;
+    esac
+}
+nemesis_systemd_upgrade() { record_hosts "$1 $2"; }
+STUB
+: > "$SANDBOX/upgrade.tar"
+: > "$CALLS"
+upgrade="$SANDBOX/scenarios/maintenance/rolling-upgrade.sh"
+"$BASH_BIN" "$upgrade" --hosts selected-a -f "$SANDBOX/upgrade.tar"
+"$BASH_BIN" "$upgrade" --hosts selected-a -D
+[[ $(<"$CALLS") == $'selected-a apply\nselected-a restore\nselected-a restore' ]]
+if "$BASH_BIN" "$upgrade" --hosts selected-a,selected-b -D; then exit 1; fi
+printf 'rolling-upgrade: explicit target passed\n'

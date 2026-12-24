@@ -20,12 +20,13 @@ _chaos_iptables_operation_chain() {
 _nemesis_iptables_run_remote() {
     local host="$1" action="$2"
     shift 2
-    local remote_cmd arg output line rc=0
+    local remote_cmd arg output line script rc=0
     printf -v remote_cmd 'sudo bash -s -- %q' "${action}"
     for arg in "$@"; do
         printf -v remote_cmd '%s %q' "${remote_cmd}" "${arg}"
     done
-    output="$(ssh "${SSH_OPTS[@]}" "${host}" "${remote_cmd}" < "${CHAOS_REPO_DIR}/nemesis/iptables-remote.sh")" || rc=$?
+    script=$(chaos_background_script "$CHAOS_REPO_DIR/nemesis/iptables-remote.sh") || return 1
+    output="$(ssh "${SSH_OPTS[@]}" "$host" "$remote_cmd" <<<"$script")" || rc=$?
     while IFS= read -r line || [[ -n "${line}" ]]; do
         [[ -n "${line}" ]] || continue
         if [[ "${line}" =~ ^observation\ operation=([0-9a-f]{32})\ resource=(iptables:[0-9a-f]{32})\ state=(active|clean|check_failed|unreachable)\ boot_id=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\ revision=([0-9]+)\ recovery_armed=(true|false)\ cancelled=(true|false)\ code=([A-Za-z0-9_.:-]+)$ ]]; then

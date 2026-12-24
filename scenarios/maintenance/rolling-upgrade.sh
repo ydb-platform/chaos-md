@@ -2,7 +2,7 @@
 # Rolling upgrade бинарника ydbd на одной ноде (немезис systemd, upgrade-API)
 # с автооткатом по таймеру:
 #   1. Копируем дистрибутив на хост (если нужно).
-#   2. Распаковка нового бинарника в /tmp/ydbd.new.
+#   2. Распаковка нового бинарника под блокировкой операции.
 #   3. Бэкап текущего ydbd → ~/${BACKUP_FILE}.
 #   4. На хосте взводится таймер отката; остановка сервисов и установка бинарника.
 #   5. systemctl start storage → tenants.
@@ -52,14 +52,16 @@ if [[ "${MODE_CHECK}" == true ]]; then
     exit 0
 fi
 
+if [[ -n ${EXPLICIT_HOSTS[*]:-} ]]; then
+    [[ ${#EXPLICIT_HOSTS[@]} == 1 ]] || { echo "Для обновления нужен ровно один узел" >&2; exit 1; }
+    NODE_HOST=${EXPLICIT_HOSTS[0]}
+fi
+
 if [[ "${MODE_TEARDOWN}" == true ]]; then
     chaos_log_script_start
     trap 'chaos_log_script_end' EXIT
     log "Досрочный откат на ${NODE_HOST}"
-    nemesis_systemd_upgrade_disarm_timer "${NODE_HOST}"
-    nemesis_systemd_upgrade_svc_stop    "${NODE_HOST}"
-    nemesis_systemd_upgrade_restore     "${NODE_HOST}"
-    nemesis_systemd_upgrade_svc_start   "${NODE_HOST}"
+    nemesis_systemd_upgrade "$NODE_HOST" restore
     log_tl "CHAOS_CANCEL" "rolling upgrade  scope=node  host=${NODE_HOST}"
     exit 0
 fi
@@ -79,10 +81,7 @@ _upgrade_exit() {
     local rc=$?
     trap - EXIT
     if [[ "$UPGRADE_RESTORE_ON_EXIT" == true ]]; then
-        nemesis_systemd_upgrade_svc_stop "$NODE_HOST" || true
-        if nemesis_systemd_upgrade_restore "$NODE_HOST" && nemesis_systemd_upgrade_svc_start "$NODE_HOST"; then
-            nemesis_systemd_upgrade_disarm_timer "$NODE_HOST" || true
-        fi
+        nemesis_systemd_upgrade "$NODE_HOST" restore || true
     fi
     log_tl "CHAOS_CANCEL" "rolling upgrade  scope=node  host=${NODE_HOST}  (прервано; резервный таймер отката)" || true
     chaos_log_script_end "$rc"
@@ -112,13 +111,8 @@ if [[ -z "${YDBD_PATH}" ]]; then
 fi
 log "Найден: ${YDBD_PATH}"
 
-nemesis_systemd_upgrade_extract   "${NODE_HOST}" "${YDBD_PATH}"
-nemesis_systemd_upgrade_backup    "${NODE_HOST}"
+TIMEOUT="$((TIMEOUT + 120))" nemesis_systemd_upgrade "$NODE_HOST" apply "$YDBD_PATH"
 UPGRADE_RESTORE_ON_EXIT=true
-TIMEOUT="$((TIMEOUT + 120))" nemesis_systemd_upgrade_arm_timer "${NODE_HOST}"
-nemesis_systemd_upgrade_svc_stop  "${NODE_HOST}"
-nemesis_systemd_upgrade_place     "${NODE_HOST}"
-nemesis_systemd_upgrade_svc_start "${NODE_HOST}"
 
 log_tl "CHAOS_START" "rolling upgrade  scope=node  host=${NODE_HOST}  timeout=${TIMEOUT}s"
 
@@ -126,10 +120,7 @@ log_wait_sec "${TIMEOUT}"
 chaos_wait_with_timer "${TIMEOUT}" "rolling upgrade  ${NODE_HOST}"
 
 log "Ручной откат после ожидания (отмена фонового таймера)"
-nemesis_systemd_upgrade_svc_stop     "${NODE_HOST}"
-nemesis_systemd_upgrade_restore      "${NODE_HOST}"
-nemesis_systemd_upgrade_svc_start    "${NODE_HOST}"
-nemesis_systemd_upgrade_disarm_timer "${NODE_HOST}"
+nemesis_systemd_upgrade "$NODE_HOST" restore
 UPGRADE_RESTORE_ON_EXIT=false
 
 trap 'chaos_log_script_end' EXIT

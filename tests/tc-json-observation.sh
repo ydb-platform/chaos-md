@@ -11,6 +11,8 @@ json="$(${BASH:-bash} -c '
     CHAOS_REPO_DIR="$1"
     SSH_OPTS=()
     source "$1/lib/json.sh"
+    CHAOS_LIB_DIR="$1/lib"
+    source "$1/lib/ssh.sh"
     source "$1/nemesis/tc.sh"
     ssh() {
         cat >/dev/null
@@ -33,6 +35,8 @@ if ${BASH:-bash} -c '
     CHAOS_REPO_DIR="$1"
     SSH_OPTS=()
     source "$1/lib/json.sh"
+    CHAOS_LIB_DIR="$1/lib"
+    source "$1/lib/ssh.sh"
     source "$1/nemesis/tc.sh"
     ssh() { cat >/dev/null; echo malformed; }
     _nemesis_tc_run_remote node-a check "${CHAOS_OPERATION_ID}" any /tmp/state eth0
