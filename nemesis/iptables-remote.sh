@@ -257,8 +257,8 @@ apply_operation() {
     bash -n "${op_dir}/recover.sh" || fail 'recovery timer script is invalid'
     rm -f "${op_dir}/timer.ready"
     write_value "${op_dir}/phase" armed
-    nohup "${op_dir}/recover.sh" "${operation}" "${STATE_ROOT}" "${timeout_s}" 9>&- </dev/null >/dev/null 2>&1 &
-    timer_pid=$!; write_value "${op_dir}/timer.pid" "${timer_pid}"
+    timer_pid=$(bg_start /dev/null "$op_dir/recover.sh" "${operation}" "${STATE_ROOT}" "${timeout_s}" 9>&-) || fail 'recovery timer launch failed'
+    write_value "${op_dir}/timer.pid" "${timer_pid}"
     for _ in {1..100}; do
         if [[ -f "${op_dir}/timer.ready" ]]; then timer_ready=true; break; fi
         kill -0 "${timer_pid}" 2>/dev/null || break

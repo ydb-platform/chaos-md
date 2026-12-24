@@ -133,7 +133,7 @@ if [[ $RESTART_MODE == pdisk ]]; then
         rm -f "$saved"
     fi
 elif [[ $RESTART_MODE == storage ]]; then
-    log "Перезапуск storage после автовосстановления метки"
-    nemesis_proc_ydbd_restart "${NODE_HOST}"
+    nemesis_disk_teardown "$NODE_HOST" "$DEVICE"
+    nemesis_proc_ydbd_restart "$NODE_HOST"
 fi
 log_tl "CHAOS_END  " "disk fail  scope=node  host=${NODE_HOST}  device=${DEVICE}"

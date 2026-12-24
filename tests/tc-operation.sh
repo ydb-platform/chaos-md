@@ -104,7 +104,12 @@ OP4=44444444444444444444444444444444
 STATE="${TMP}/state"
 
 run_remote() {
-    "${BASH}" "${REMOTE}" "$@"
+    {
+        cat "$ROOT/lib/background.sh"
+        echo 'busctl() { echo "b false"; }'
+        echo 'CHAOS_BACKGROUND_MODE=nohup'
+        cat "$REMOTE"
+    } | "$BASH" -s -- "$@"
 }
 
 assert_absent() {

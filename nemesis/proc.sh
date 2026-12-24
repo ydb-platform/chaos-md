@@ -28,38 +28,22 @@ nemesis_proc_freeze_apply() {
     local remote_script
     remote_script=$(cat <<REMOTE
 set -euo pipefail
-if [ -f /tmp/proc-freeze.pid ]; then
-    kill \$(cat /tmp/proc-freeze.pid) 2>/dev/null || true
-    rm -f /tmp/proc-freeze.pid
-fi
 pids=\$(pgrep -f -- ${bin_q} || true)
 if [ -z "\${pids}" ]; then echo "ОШИБКА: процессы ydbd не найдены" >&2; exit 1; fi
+resume() { sudo -n kill -CONT "\$@"; }
+recovery_reserve freeze
+recovery_arm ${timeout_s} resume \${pids}
 sudo kill -STOP \${pids}
-echo "\${pids}" | tr '\n' ' ' > /tmp/proc-freeze.pids
-nohup bash -c "sleep ${timeout_s} && sudo kill -CONT \$(cat /tmp/proc-freeze.pids) 2>/dev/null && rm -f /tmp/proc-freeze.pid /tmp/proc-freeze.pids" >/dev/null 2>&1 &
-echo \$! > /tmp/proc-freeze.pid
 REMOTE
 )
     chaos_log_remote_script "Удалённый скрипт proc freeze, хост ${host}" "${remote_script}"
-    ssh "${SSH_OPTS[@]}" "${host}" "bash -s" <<<"${remote_script}"
+    chaos_ssh_recovery "$host" "$remote_script"
 }
 
 nemesis_proc_freeze_teardown() {
-    local host="$1"
-    local bin="${YDBD_BIN:-/opt/ydb/bin/ydbd}" bin_q
-    printf -v bin_q '%q' "${bin}"
-    chaos_term_remote_cmd "ssh ${host}  kill -CONT ydbd + remove timer"
-    local remote_script
-    remote_script=$(cat <<REMOTE
-set -euo pipefail
-if [ -f /tmp/proc-freeze.pid ]; then kill \$(cat /tmp/proc-freeze.pid) 2>/dev/null || true; rm -f /tmp/proc-freeze.pid; fi
-pids=\$(pgrep -f -- ${bin_q} || true)
-[ -n "\${pids}" ] && sudo kill -CONT \${pids} 2>/dev/null || true
-rm -f /tmp/proc-freeze.pids
-REMOTE
-)
-    chaos_log_remote_script "Удалённый скрипт proc freeze teardown, хост ${host}" "${remote_script}"
-    ssh "${SSH_OPTS[@]}" "${host}" "bash -s" <<<"${remote_script}"
+    local host=$1
+    chaos_term_remote_cmd "ssh $host  kill -CONT для замороженных процессов"
+    chaos_ssh_recovery "$host" 'set -euo pipefail; recovery_restore freeze'
 }
 
 nemesis_proc_kill_apply() {
@@ -183,7 +167,7 @@ nemesis_proc_ydbd_restart() {
 set -euo pipefail
 pids=\$(pgrep -f -- ${bin_q} || true)
 if [ -z "\${pids}" ]; then
-    setsid nohup bash -c ${cmd_q} >/dev/null 2>&1 </dev/null &
+    bg_start /dev/null setsid bash -c ${cmd_q} >/dev/null
     sleep 3
     pids=\$(pgrep -f -- ${bin_q} || true)
 fi
@@ -191,6 +175,8 @@ echo "PROC_PIDS=\${pids:-none}"
 REMOTE
 )
         # Команда запуска может содержать параметры аутентификации.
+        remote_script="$(chaos_background_script)
+$remote_script"
         out=$(_nemesis_proc_ssh_retry "${host}" "${remote_script}") || return 1
         log "Процессы на ${host}: ${out##*PROC_PIDS=}"
         [[ "${CHAOS_DRY_RUN:-false}" == true || ( "${out}" == *PROC_PIDS=* && "${out}" != *PROC_PIDS=none* ) ]]

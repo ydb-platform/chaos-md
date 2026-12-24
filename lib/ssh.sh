@@ -93,3 +93,22 @@ ssh_scp_to() {
         -o ControlMaster=no -o ControlPath=none \
         "${SSH_OPTS[@]}" "${src}" "${host}:${dst}"
 }
+
+# Передаём библиотеку вместе со скриптом, в том числе через sudo bash -s.
+chaos_background_script() {
+    printf 'CHAOS_BACKGROUND_MODE=%q\n' "${CHAOS_BACKGROUND_MODE:-auto}"
+    cat "${CHAOS_LIB_DIR}/background.sh" "$@"
+}
+
+chaos_ssh_recovery() {
+    local host=$1 script=$2 prelude owner=$CHAOS_OPERATION_ID
+    if [[ ${MODE_TEARDOWN:-false} != true ]]; then
+        owner+=":${CHAOS_RUN_ID:-$CHAOS_OPERATION_ID}"
+    elif [[ ${CHAOS_OPERATION_EXPLICIT:-false} != true ]]; then
+        owner=any
+    fi
+    prelude=$(chaos_background_script "$CHAOS_LIB_DIR/../nemesis/recovery.sh") || return 1
+    ssh ${SSH_OPTS[@]+"${SSH_OPTS[@]}"} "$host" "${3:-bash -s}" <<<"$prelude
+CHAOS_BG_OP=$(printf %q "$owner")
+$script"
+}

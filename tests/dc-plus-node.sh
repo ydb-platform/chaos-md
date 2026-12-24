@@ -5,6 +5,8 @@ LOG_DIR="$(mktemp -d)"
 trap 'rm -rf "${LOG_DIR}"' EXIT
 source "${ROOT}/lib/hosts.sh"
 source "${ROOT}/lib/util.sh"
+CHAOS_LIB_DIR="$ROOT/lib"
+source "$ROOT/lib/ssh.sh"
 
 EXPLICIT_HOSTS=()
 DC_HOSTS=(dc1-a dc1-b proxy)
