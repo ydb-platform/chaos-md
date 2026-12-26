@@ -136,6 +136,8 @@ CHAOS_ORIGINAL_DISK_PARTUUID=""  # PARTUUID штатного раздела, н�
 CHAOS_SMALL_DISK_DEVICE=""       # диск с отдельным, заранее подготовленным разделом
 CHAOS_SMALL_DISK_PARTUUID=""     # PARTUUID резервного раздела, не файловой системы
 CHAOS_SMALL_DISK_LABEL="ydb_disk_new"
+# pdisk — перезапуск PDisk через API; service — stop/start YDBD_STORAGE_SERVICE
+CHAOS_SMALL_DISK_RESTART_MODE=pdisk
 CHAOS_DISK_VERIFY_HOOK=""        # необязательная проверка данных на меньшем диске
 CHAOS_DC_PARTITION_HOOK=""       # dc-partition: builtin для nft или путь к обработчику между DC_HOSTS и DC_ALT_HOSTS
 CHAOS_DC_THIRD_HOST=""           # контрольный узел третьего ЦОД для builtin

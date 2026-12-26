@@ -15,7 +15,7 @@ HOOK="${CHAOS_SMALL_DISK_HOOK:-}"
 GUARD_ARGS=("${DEFAULT_DISK_DEVICE:-}" "${CHAOS_DISK_PARTNUM:-1}" "${CHAOS_DISK_LABEL_NORMAL:-}")
 if [[ "$CHAOS_DRY_RUN" == true ]]; then
     if [[ $HOOK == builtin && $MODE_CHECK != true ]]; then
-        chaos_announce "Очистка формата YDB: резервный раздел перед заменой, штатный перед возвратом после проверки репликации"
+        chaos_announce "Очистка формата YDB: резервный раздел перед заменой, штатный перед возвратом после проверки репликации; режим ${CHAOS_SMALL_DISK_RESTART_MODE:-pdisk}"
     else
         chaos_announce "Замена через CHAOS_SMALL_DISK_HOOK, возврат через ${TIMEOUT} с"
     fi
@@ -33,9 +33,17 @@ if [[ $HOOK == builtin ]]; then
     guard_hook "${DEFAULT_YDBD_BIN:-/opt/ydb/bin/ydbd}" DEFAULT_YDBD_BIN
     log "Разделы для очистки формата YDB: резервный PARTUUID=$CHAOS_SMALL_DISK_PARTUUID, штатный PARTUUID=$CHAOS_ORIGINAL_DISK_PARTUUID"
     if [[ -n ${CHAOS_DISK_VERIFY_HOOK:-} ]]; then guard_hook "$CHAOS_DISK_VERIFY_HOOK" CHAOS_DISK_VERIFY_HOOK; fi
+    restart_mode=${CHAOS_SMALL_DISK_RESTART_MODE:-pdisk}
+    [[ $restart_mode == pdisk || $restart_mode == service ]] ||
+        guard_error 'CHAOS_SMALL_DISK_RESTART_MODE должен быть pdisk или service'
+    if [[ $restart_mode == service ]]; then
+        [[ ${YDBD_STORAGE_SERVICE:-} =~ ^[a-zA-Z0-9_][a-zA-Z0-9@_.-]*$ ]] ||
+            guard_error 'Для режима service нужно корректное YDBD_STORAGE_SERVICE'
+    fi
     GUARD_ARGS+=("$CHAOS_SMALL_DISK_DEVICE" "$CHAOS_SMALL_DISK_PARTUUID" "${CHAOS_SMALL_DISK_LABEL:-ydb_disk_new}"
         "${CHAOS_DISK_LABEL_CHAOS:-test}" "${CHAOS_DISK_VERIFY_HOOK:-}"
-        "$CHAOS_ORIGINAL_DISK_PARTUUID" "${DEFAULT_YDBD_BIN:-/opt/ydb/bin/ydbd}")
+        "$CHAOS_ORIGINAL_DISK_PARTUUID" "${DEFAULT_YDBD_BIN:-/opt/ydb/bin/ydbd}"
+        "$restart_mode" "${YDBD_STORAGE_SERVICE:-}")
     guard_wait() { guard_remote "$NODE_HOST" observe; }
 else
     guard_hook "$HOOK" CHAOS_SMALL_DISK_HOOK
