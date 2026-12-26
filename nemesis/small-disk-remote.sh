@@ -60,6 +60,35 @@ rename_partition() {
     [[ $(partition_for "$new" "$device") == "$path" ]] || fail "Не подтверждена метка $new"
 }
 
+storage_restart_after_failure() {
+    local rc=$?
+    trap - EXIT
+    if ! sudo -n systemctl start "$service"; then
+        echo "YDB: Не удалось аварийно запустить $service" >&2
+    fi
+    return "$rc"
+}
+
+storage_stop() {
+    [[ $restart_mode == service ]] || return 0
+    trap storage_restart_after_failure EXIT
+    sudo -n systemctl stop "$service" || fail "Не удалось остановить $service"
+    if systemctl is-active --quiet "$service"; then
+        fail "Служба $service продолжает работать"
+    fi
+}
+
+storage_restart() {
+    if [[ $restart_mode == pdisk ]]; then
+        ydb_restart_pdisk
+        return
+    fi
+    sudo -n systemctl start "$service" || fail "Не удалось запустить $service"
+    systemctl is-active --quiet "$service" || fail "Служба $service не активна после запуска"
+    trap - EXIT
+    systemctl show "$service" -p ActiveState -p MainPID -p NRestarts
+}
+
 disk_status() {
     ydb_api "/pdisk/info?pdisk_id=$id" | jq -ce '
         .Whiteboard as $w | $w.PDisk as $p
@@ -119,6 +148,7 @@ restore_disk() {
         wait_replicated "$small_size"
         [[ $(partition_for "$normal" "$small_disk") == "$spare" ]] || fail 'Изменилась рабочая метка'
         check_uuid "$spare" "$spare_uuid"
+        storage_stop
         clear_partition "$original" "$disk" "$off" "$original_uuid" "$original_size"
         set_phase cleaned
         phase=cleaned
@@ -128,8 +158,9 @@ restore_disk() {
         rename_partition "$disk" "$original" "$original_uuid" "$off" "$normal"
         # До первого запроса перезапуска менялись только метки.
         [[ $phase != labels ]] || return 0
-        ydb_get_token
-        ydb_restart_pdisk
+        if [[ $restart_mode == pdisk ]]; then ydb_get_token; fi
+        storage_restart
+        if [[ $restart_mode == service ]]; then ydb_get_token; fi
         set_phase returning
     elif [[ $phase == returning ]]; then
         ydb_get_token
@@ -190,6 +221,11 @@ fi
 [[ $action == check || $action == apply ]]
 duration=$1 disk=/dev/${2#/dev/} part=$3 normal=$4 small_disk=/dev/${5#/dev/}
 spare_uuid=$6 reserve=$7 off=$8 verify=$9 original_uuid=${10} ydbd=${11}
+restart_mode=${12} service=${13}
+[[ $restart_mode == pdisk || $restart_mode == service ]] || fail 'Неизвестный режим перезапуска'
+if [[ $restart_mode == service ]]; then
+    [[ $service =~ ^[a-zA-Z0-9_][a-zA-Z0-9@_.-]*$ ]] || fail 'Некорректная служба хранения'
+fi
 [[ ! -e $state/active && ! -e $active ]] || fail 'Другая операция с диском не завершена'
 [[ $disk != "$small_disk" && $normal != "$reserve" && $off != "$normal" && $off != "$reserve" &&
    $reserve =~ ^[[:alnum:]_.-]+$ && $off =~ ^[[:alnum:]_.-]+$ && ! -L /dev/disk/by-partlabel/$off ]] ||
@@ -204,6 +240,12 @@ spare=$(partition_for "$reserve" "$small_disk")
 check_uuid "$original" "$original_uuid"
 check_uuid "$spare" "$spare_uuid"
 sudo -n fuser -V >/dev/null 2>&1 || fail 'Нужен sudo -n fuser'
+if [[ $restart_mode == service ]]; then
+    for verb in stop start; do
+        sudo -n -l systemctl "$verb" "$service" >/dev/null ||
+            fail "Нет прав на systemctl $verb $service"
+    done
+fi
 for path in "$spare" "$original"; do
     sudo -n -l "$ydbd" admin bs disk obliterate "$path" >/dev/null || fail "Нет прав на очистку $path"
 done
@@ -228,7 +270,7 @@ echo "PDisk $id: до замены $before"
 owner=$operation
 cp "$0" "$script"
 declare -p owner disk part normal small_disk original original_uuid spare spare_uuid reserve off verify ydbd \
-    id original_size small_size required duration url bin profile endpoint database ca recovery > "$active.tmp"
+    restart_mode service id original_size small_size required duration url bin profile endpoint database ca recovery > "$active.tmp"
 set_phase initial
 mv "$active.tmp" "$active"
 # Срок учитывает запуск PDisk и ограниченное время внешней проверки.
@@ -239,10 +281,11 @@ systemctl --user is-active --quiet "$unit.timer"
 wait_replicated "$original_size"
 [[ $(partition_for "$normal" "$disk") == "$original" ]] || fail 'Изменилась рабочая метка'
 check_uuid "$original" "$original_uuid"
+storage_stop
 clear_partition "$spare" "$small_disk" "$reserve" "$spare_uuid" "$small_size"
 set_phase labels
 rename_partition "$disk" "$original" "$original_uuid" "$normal" "$off"
 rename_partition "$small_disk" "$spare" "$spare_uuid" "$reserve" "$normal"
 set_phase switching
-ydb_restart_pdisk
+storage_restart
 confirm_size "$small_size" 60

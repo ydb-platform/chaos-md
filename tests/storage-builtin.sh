@@ -25,6 +25,7 @@ CHAOS_STORAGE_ROLLING_HOSTS=(a b)
 YDBD_STORAGE_SERVICE=ydbd-storage.service
 CHAOS_STORAGE_RECOVERY_TIMEOUT=1
 CHAOS_SMALL_DISK_HOOK=builtin
+CHAOS_SMALL_DISK_RESTART_MODE=${CHAOS_SMALL_DISK_RESTART_MODE:-pdisk}
 DEFAULT_DISK_DEVICE=main
 CHAOS_ORIGINAL_DISK_PARTUUID=cccc1111-dddd-2222-eeee-333333333333
 case ${FAIL:-} in
@@ -86,6 +87,12 @@ sudo)
     [[ $1 == -n ]]
     case $2 in
         -l)
+            if [[ $3 == systemctl ]]; then
+                [[ $4 == stop || $4 == start ]]
+                [[ $5 == ydbd-storage.service ]]
+                [[ ${FAIL:-} != service_denied ]]
+                exit
+            fi
             [[ $* == "-n -l /opt/ydb/bin/ydbd admin bs disk obliterate $8" ]]
             [[ $8 == /dev/main1 || $8 == /dev/extra1 ]]
             [[ ${FAIL:-} != denied || $8 != /dev/main1 ]]
@@ -111,7 +118,20 @@ sudo)
                     [[ ${FAIL:-} != spare_wipe ]] ;;
                 *) exit 1 ;;
             esac ;;
-        systemctl) touch restarted ;;
+        systemctl)
+            touch restarted
+            case $3 in
+                stop)
+                    touch service_stopped
+                    [[ ${FAIL:-} != stop_failed_after_stop ]] ;;
+                start)
+                    rm -f service_stopped
+                    if [[ $(<extra) == storage ]]; then echo extra >current
+                    elif [[ $(<main) == storage ]]; then echo main >current; touch returned
+                    fi ;;
+                restart) : ;;
+                *) exit 1 ;;
+            esac ;;
         sgdisk)
             if [[ ${FAIL:-} == partial && $5 == /dev/extra && $4 == 1:storage ]]; then exit 1; fi
             if [[ ${FAIL:-} == restore && $5 == /dev/main && $4 == 1:storage ]]; then exit 1; fi
@@ -127,8 +147,11 @@ systemd-run)
     shift
     printf '%q ' "$@" >timer
     [[ ${FAIL:-} != timer ]] ;;
-ydb) echo fake-token ;;
+ydb)
+    [[ ! -e service_stopped ]] || { echo "$name вызван при остановленной службе" >&2; exit 1; }
+    echo fake-token ;;
 curl)
+    [[ ! -e service_stopped ]] || { echo "$name вызван при остановленной службе" >&2; exit 1; }
     read -r cookie
     [[ $cookie == 'Cookie: ydb_session_id=fake-token' ]]
     vd='{"GroupID":42,"GroupGeneration":2,"Ring":0,"Domain":0,"VDisk":0}'
@@ -163,7 +186,15 @@ curl)
             echo '{"result":true}' ;;
         *) echo "Unexpected: $*" >&2; exit 1 ;;
     esac ;;
-flock|systemctl|sgdisk|partx|udevadm|sleep) : ;;
+systemctl)
+    if [[ ${1:-} == is-active ]]; then
+        [[ ${FAIL:-} == stop_active ]] || [[ ! -e service_stopped ]]
+    elif [[ ${1:-} == show ]]; then
+        if [[ -e service_stopped ]]; then echo 'ActiveState=inactive'; else echo 'ActiveState=active'; fi
+        echo 'MainPID=123'
+        echo 'NRestarts=0'
+    fi ;;
+flock|sgdisk|partx|udevadm|sleep) : ;;
 *) exit 1 ;;
 esac
 FAKE
@@ -192,6 +223,9 @@ ok "$rolling" -1 -t 1
 [[ $(grep -c 'systemctl restart' events) == 2 ]]
 rm -f restarted events
 ok "$disk" -C
+CHAOS_SMALL_DISK_RESTART_MODE=invalid reject "$disk" -1 -t 1
+restored
+[[ ! -e events && ! -e timer ]]
 ok "$disk" -1 --dry-run
 [[ ! -e events && ! -e timer ]]
 for failure in size busy missing timer unconfigured wrong_uuid denied spare_open; do
@@ -240,6 +274,49 @@ FAIL=returned reject "$disk" -1 -t 1
 ok "$disk" -D
 restored
 [[ $(grep -c '^restart$' events) == 2 && $(grep -c 'obliterate /dev/main1' events) == 1 ]]
+: > events
+rm -f returned restarted service_stopped
+CHAOS_SMALL_DISK_RESTART_MODE=service ok "$disk" -1 -t 1
+restored
+[[ ! -e service_stopped ]]
+[[ $(grep -E 'systemctl (stop|start)|restart|verify|obliterate|sgdisk' events) == 'a -n systemctl stop ydbd-storage.service
+a -n /opt/ydb/bin/ydbd admin bs disk obliterate /dev/extra1
+a -n sgdisk -c 1:test /dev/main
+a -n sgdisk -c 1:storage /dev/extra
+a -n systemctl start ydbd-storage.service
+verify 1-3
+a -n systemctl stop ydbd-storage.service
+a -n /opt/ydb/bin/ydbd admin bs disk obliterate /dev/main1
+a -n sgdisk -c 1:ydb_disk_new /dev/extra
+a -n sgdisk -c 1:storage /dev/main
+a -n systemctl start ydbd-storage.service' ]]
+rm -f events timer
+CHAOS_SMALL_DISK_RESTART_MODE=service FAIL=service_denied reject "$disk" -1 -t 1
+restored
+[[ ! -e events && ! -e timer ]]
+: > events
+rm -f returned restarted service_stopped
+CHAOS_SMALL_DISK_RESTART_MODE=service FAIL=stop_active reject "$disk" -1 -t 1
+restored
+[[ $(grep -E 'systemctl (stop|start)' events) == 'a -n systemctl stop ydbd-storage.service
+a -n systemctl start ydbd-storage.service' ]] || { cat events; exit 1; }
+[[ ! -e service_stopped ]]
+: > events
+rm -f returned restarted service_stopped
+CHAOS_SMALL_DISK_RESTART_MODE=service FAIL=stop_failed_after_stop reject "$disk" -1 -t 1
+restored
+grep -q 'YDB: Не удалось остановить ydbd-storage.service' output
+if grep -q 'obliterate' events; then cat events; exit 1; fi
+[[ $(grep -E 'systemctl (stop|start)' events) == 'a -n systemctl stop ydbd-storage.service
+a -n systemctl start ydbd-storage.service' ]] || { cat events; exit 1; }
+[[ ! -e service_stopped ]]
+: > events
+rm -f returned restarted service_stopped
+CHAOS_SMALL_DISK_RESTART_MODE=service FAIL=partial reject "$disk" -1 -t 1
+restored
+[[ ! -e service_stopped ]]
+[[ $(grep -c '^a -n systemctl stop ydbd-storage.service$' events) -ge 1 ]]
+[[ $(grep -c '^a -n systemctl start ydbd-storage.service$' events) -ge 1 ]]
 : > events
 ok "$disk" -1 -t 1
 restored
